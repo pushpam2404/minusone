@@ -6,7 +6,7 @@ A database where the views are never stale. You write a SQL view once, and from 
 
 The name is the idea. Inside the engine a change is a row with a weight: an insert is `+1`, a delete is the same row with `-1`, an update is one of each. Joins, groups and top-k lists take weighted rows in and pass weighted rows on, so the work depends on the size of the change and not on the size of the table.
 
-It can follow a real Postgres database and keep views over it, and you query it with `psql` or a normal Postgres driver. It is about 15,000 lines of Go, plus tests, with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
+It can follow a real Postgres database and keep views over it, and you query it with `psql` or a normal Postgres driver. It is about 17,500 lines of Go, plus tests, with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
 
 ```sql
 create table city   (id int primary key, name text not null);
@@ -59,11 +59,11 @@ One row changes in a table of orders, and a grouped view over it has to be right
 
 | Rows in the table | Run the query again | Update the view, saved to disk | The same without waiting for the disk |
 |---:|---:|---:|---:|
-| 10,000 | 13.3 ms | 5.00 ms | 26 µs |
-| 100,000 | 116 ms | 4.99 ms | 19 µs |
-| 1,000,000 | 1,559 ms | 4.99 ms | 23 µs |
+| 10,000 | 11.5 ms | 4.98 ms | 24 µs |
+| 100,000 | 114 ms | 4.98 ms | 19 µs |
+| 1,000,000 | 1,627 ms | 4.88 ms | 24 µs |
 
-The query gets slower as the table grows and the update does not. Nearly all of the 5 ms is the disk confirming the write. Writers that arrive together share that wait: one writer gets 199 commits per second, 64 writers get 2,991.
+The query gets slower as the table grows and the update does not. Nearly all of the 5 ms is the disk confirming the write. Writers that arrive together share that wait: one writer gets 200 commits per second, 64 writers get 3,484.
 
 ## Does it survive a crash?
 
@@ -80,7 +80,7 @@ go run ./cmd/minusone sim -runs 1500       # 13 to 30 seconds on an M4 laptop
 go run ./cmd/minusone sim -seed 8          # one run, with every statement and disk operation printed
 ```
 
-1,500 seeds are about 137,000 commits, 10,000 power cuts and 151,000 comparisons.
+1,500 seeds are about 137,000 commits, 10,500 power cuts and 152,000 comparisons.
 
 To check that the simulator would notice a broken database, I broke it on purpose in nine ways, such as skipping an fsync, swapping the order inside a join, or saving the upstream position separately from the data. It caught all nine within the first 10 seeds.
 
@@ -98,7 +98,7 @@ The simulator covers power cuts. For the real program, `TestKill` covers sudden 
 go run ./cmd/minusone compare -seeds 2000    # about 30 seconds
 ```
 
-That is 130,000 comparisons with no wrong result. Counted separately: 232 times only one side reported a division by zero (208 times minusone, 24 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include subqueries and window functions, and a separate test runs about 100 hand-written ones the same way.
+That is 130,000 comparisons with no wrong result. Counted separately: 197 times only one side reported a division by zero (39 times minusone, 158 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include every kind of join, subqueries, set operations and window functions. Separate tests run a list of hand-written queries, and a script of writes against tables full of constraints, the same way.
 
 Building this turned up differences in how SQL is read. I fixed eight: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
@@ -125,18 +125,21 @@ table changes (+1 / -1) ─────────────────┘
 
 ## What it speaks
 
-Queries: inner and left joins, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `WITH`, subqueries anywhere (`EXISTS`, `IN`, scalar, correlated), window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value` and the aggregates, with `ROWS` frames), `ORDER BY ... LIMIT`, `FILTER`, `CASE` and the common text, number and date functions. All of it works in a view that stays current, and views can read other views. `INSERT`, `UPDATE`, `DELETE` and transactions work on tables, with or without a primary key.
+Queries: every join including `FULL` and `NATURAL`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON`, `UNION`, `INTERSECT`, `EXCEPT`, `WITH`, subqueries anywhere (`EXISTS`, `IN`, scalar, correlated), window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value` and the aggregates, with `ROWS`, `RANGE` and `GROUPS` frames), `ORDER BY ... LIMIT`, `FILTER`, `CASE` and the common text, number and date functions. All of it works in a view that stays current, and views can read other views. `now()` works everywhere except in a view, which could not stay right as time passes.
 
-Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`.
+Writes: `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, `ON CONFLICT` and transactions. Tables can have defaults, `CHECK`, `UNIQUE` and foreign keys with `ON DELETE CASCADE` or `SET NULL`, and do not need a primary key.
 
-Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. psycopg and `pg` have a test in this repo, asyncpg I tried by hand.
+Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`. Dates, UUIDs, JSON and enums from a Postgres you follow arrive as text.
+
+Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The tests run all of them. Statements a driver sends as one batch succeed or fail together.
 
 ### What it does not do
 
-- **SQL:** no `RIGHT`, `FULL` or `NATURAL JOIN`, `EXCEPT`, `INTERSECT`, `DISTINCT ON`, `RANGE` frames, `INSERT ... SELECT`, column defaults, checks or foreign keys. You get an error that says so. `now()` and `random()` are refused because a view over them could not stay right.
-- **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. If a statement in a driver's pipeline fails, the ones before it are kept.
+- **SQL:** no recursive queries, `UPDATE ... FROM`, `ALTER TABLE`, `ON UPDATE CASCADE` or deferred constraints, and no `RIGHT` or `FULL JOIN` inside a correlated subquery. These are errors, never a wrong answer.
+- **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. Constraints get generated names.
 - **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result.
-- **Following Postgres:** while the first copy runs you can see part of a table. One upstream transaction can be 512 MB at most.
+- **Writers that overlap:** if someone else commits while your transaction is open, yours fails with 40001 and has to run again. That includes a driver's batch.
+- **Following Postgres:** a table cannot be read until its first copy is done. It needs a primary key, and `float` columns or `numeric` without a scale have to be left out of the publication. One upstream transaction can be 512 MB at most.
 - **One machine:** there is no replication and no failover.
 
 A data directory made before windows and subqueries were added has an older layout and is refused. Delete it and start again.
