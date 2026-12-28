@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 
 	"github.com/pushpam2404/minusone/internal/flow"
+	"github.com/pushpam2404/minusone/internal/sql"
 	"github.com/pushpam2404/minusone/internal/value"
 )
 
@@ -54,7 +55,7 @@ func (e *Engine) Ingest(source string, txs []SourceTx) error {
 				continue
 			}
 			for _, op := range t.Ops {
-				if err := w.applyOp(op); err != nil {
+				if err := w.Apply(op); err != nil {
 					return err
 				}
 			}
@@ -65,10 +66,14 @@ func (e *Engine) Ingest(source string, txs []SourceTx) error {
 	})
 }
 
-func (w *Writer) applyOp(op SourceOp) error {
+// Apply makes one upstream change to a table.
+func (w *Writer) Apply(op SourceOp) error {
 	r, err := w.cat.need(op.Table)
 	if err != nil {
 		return err
+	}
+	if r.IsView() {
+		return sql.Errorf(sql.CodeWrongObject, "%q is a view and cannot follow an upstream table", op.Table)
 	}
 	if op.Truncate {
 		return w.Truncate(r)
