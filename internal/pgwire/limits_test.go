@@ -163,7 +163,8 @@ func TestLargeMessage(t *testing.T) {
 	c.nc.SetDeadline(time.Now().Add(time.Minute)) // slow under -race
 	c.query("create table t (id int primary key, s text)", "C CREATE TABLE", "Z I")
 	c.query("insert into t values (1, '"+strings.Repeat("x", 3<<20)+"')", "C INSERT 0 1", "Z I")
-	c.query("select 1"+strings.Repeat("+1", 2<<20), "E 54001", "Z I")
+	c.query("select 1"+strings.Repeat("+1", 1<<20), "E 54001", "Z I")
+	c.query("select 1"+strings.Repeat("+1", 2<<20), "E 54000", "Z I")
 }
 
 func TestScript(t *testing.T) {

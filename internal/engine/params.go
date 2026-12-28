@@ -39,8 +39,17 @@ func (s *Session) plan(stmt sql.Statement) {
 		if err != nil {
 			return
 		}
+		if stmt.Query != nil {
+			flow.PlanOnce(stmt.Query, cat.lookup)
+		}
+		if stmt.Conflict != nil {
+			(&Writer{cat: cat}).resolver(r, stmt.Conflict)
+		}
 		for _, row := range stmt.Rows {
 			for i, x := range row[:min(len(row), len(at))] {
+				if _, ok := x.(*sql.Default); ok {
+					continue
+				}
 				flow.Constant(x, r.Columns[at[i]].Type)
 			}
 		}

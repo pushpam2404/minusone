@@ -145,6 +145,10 @@ func (p *parser) sum() Expr {
 		}
 		p.i++
 		p.link(&n)
+		if p.word("interval") {
+			x = p.interval(x, t.text == "-")
+			continue
+		}
 		x = &Binary{t.text, x, p.product()}
 	}
 }
@@ -266,7 +270,12 @@ func (p *parser) primary() Expr {
 			if p.is(tOp, "(") {
 				return &Exists{p.subquery()}
 			}
-		case "array", "interval", "row":
+		case "current_timestamp":
+			return p.now()
+		case "interval":
+			p.i--
+			p.unsupported("an INTERVAL that is not added to or taken from a time")
+		case "array", "row":
 			p.i--
 			p.unsupported(strings.ToUpper(t.text))
 		}
@@ -321,6 +330,10 @@ func (p *parser) caseExpr() Expr {
 func (p *parser) call(name token) Expr {
 	c := &Call{Name: name.text, Pos: name.pos + 1}
 	p.needOp("(")
+	if c.Name == "now" {
+		p.needOp(")")
+		return p.now()
+	}
 	if p.op("*") {
 		c.Star = true
 		p.needOp(")")
@@ -350,56 +363,12 @@ func (p *parser) call(name token) Expr {
 		c.Args = []Expr{&Case{Whens: []When{{cond, c.Args[0]}}}}
 	}
 	if p.word("over") {
-		c.Over = p.window()
+		if p.is(tOp, "(") {
+			c.Over = p.window()
+		} else {
+			c.Over = &Window{Name: p.name(), Whole: true}
+			p.windows = append(p.windows, c.Over)
+		}
 	}
 	return c
-}
-
-func (p *parser) window() *Window {
-	if !p.is(tOp, "(") {
-		p.unsupported("a named window, write it out after OVER")
-	}
-	p.needOp("(")
-	w := &Window{}
-	if p.word("partition", "by") {
-		w.Partition = list(p, p.expression)
-	}
-	if p.word("order", "by") {
-		w.OrderBy = p.orderList()
-	}
-	if p.is(tWord, "range") || p.is(tWord, "groups") {
-		p.unsupported("a " + strings.ToUpper(p.peek().text) + " frame, ROWS works")
-	}
-	if p.word("rows") {
-		f := &Frame{}
-		if p.word("between") {
-			f.From = p.bound()
-			p.need("and")
-			f.To = p.bound()
-		} else {
-			f.From = p.bound()
-		}
-		if f.From > f.To || f.From == Unbounded || f.To == -Unbounded {
-			panic(Errorf("42P20", "the frame ends before it starts"))
-		}
-		w.Frame = f
-	}
-	p.needOp(")")
-	return w
-}
-
-// bound reads one end of a frame as an offset from the current row.
-func (p *parser) bound() int {
-	if p.word("current", "row") {
-		return 0
-	}
-	n := Unbounded
-	if !p.word("unbounded") {
-		n = min(p.integer(), Unbounded)
-	}
-	if p.word("preceding") {
-		return -n
-	}
-	p.need("following")
-	return n
 }

@@ -14,6 +14,7 @@ type Column struct {
 	Name    string
 	Type    value.Type
 	NotNull bool
+	Default string `json:",omitempty"` // the expression as written
 }
 
 // Relation is a stored table, or a view that is kept up to date.
@@ -25,6 +26,25 @@ type Relation struct {
 	Text    string // the query of a view
 	Origin  string // the replication source that owns the table, if any
 	Plan    *Plan  `json:"-"`
+
+	Indexes    []Index     `json:",omitempty"`
+	Checks     []string    `json:",omitempty"` // conditions as written
+	References []Reference `json:",omitempty"`
+	Conditions []Expr      `json:"-"` // Checks, ready to run
+}
+
+// Index finds rows by some of their columns.
+type Index struct {
+	Columns []int
+	Unique  bool
+}
+
+// Reference says that Columns hold a primary key of Table, or a NULL.
+type Reference struct {
+	Table    uint32
+	Columns  []int // in the order of the key of Table
+	OnDelete string
+	Index    int // of Columns, to find the rows that refer to a key
 }
 
 // IsView tells views from tables.
@@ -70,7 +90,9 @@ func PlanOnce(q *sql.Query, lookup func(string) *Relation) (*Plan, error) {
 
 func (p *planner) top(q *sql.Query) (*Plan, error) {
 	if !p.oneOff && len(q.OrderBy) > 0 && q.Limit == nil && q.Offset == nil {
-		return nil, sql.Errorf(sql.CodeUnsupported, "ORDER BY in a view needs a LIMIT; order the rows when you read the view")
+		if q.Selects[0].DistinctOn == nil {
+			return nil, sql.Errorf(sql.CodeUnsupported, "ORDER BY in a view needs a LIMIT; order the rows when you read the view")
+		}
 	}
 	plan, err := p.query(q, p.oneOff)
 	if err != nil {
@@ -194,7 +216,12 @@ func untyped(s *sql.Select, c int) *sql.Literal {
 	return nil
 }
 
+// union plans SELECTs that are combined by UNION ALL, EXCEPT or INTERSECT.
 func (p *planner) union(plan *Plan, q *sql.Query) error {
+	what := "UNION"
+	if q.Op != "" {
+		what = strings.ToUpper(q.Op)
+	}
 	var parts []*Plan
 	for _, s := range q.Selects {
 		part := &Plan{}
@@ -202,7 +229,7 @@ func (p *planner) union(plan *Plan, q *sql.Query) error {
 			return err
 		}
 		if len(parts) > 0 && len(part.Columns) != len(parts[0].Columns) {
-			return sql.Errorf(sql.CodeSyntax, "each UNION query must have the same number of columns")
+			return sql.Errorf(sql.CodeSyntax, "each %s query must have the same number of columns", what)
 		}
 		parts = append(parts, part)
 	}
@@ -219,7 +246,7 @@ func (p *planner) union(plan *Plan, q *sql.Query) error {
 				column[i] = Expr{lit: lit}
 			}
 		}
-		column, t, err := unify("UNION", column)
+		column, t, err := unify(what, column)
 		if err != nil {
 			return err
 		}
@@ -233,6 +260,9 @@ func (p *planner) union(plan *Plan, q *sql.Query) error {
 		u.In = append(u.In, &Project{part.Root, exprs[i]})
 	}
 	plan.Root = u
+	if q.Op != "" {
+		plan.Root = &SetOp{L: u.In[0], R: u.In[1], Except: q.Op == "except", All: q.All, Op: p.op()}
+	}
 	for _, o := range q.OrderBy {
 		k, err := orderByOutput(o, plan.Columns)
 		if err != nil {
@@ -276,13 +306,19 @@ type input struct {
 	cols  []scopeColumn
 	node  Node
 	rel   *Relation // set for a plain stored table or view
-	left  bool      // LEFT JOIN
-	on    []sql.Expr
-	at    int // offset of the first column in the joined row
+	// left keeps rows of the inputs so far that find no partner here, right keeps
+	// rows of this one.
+	left, right bool
+	on          []sql.Expr
+	at          int // offset of the first column in the joined row
+	// computed columns are made after the join and come last in cols.
+	computed []Expr
 }
 
+func (in *input) outer() bool { return in.left || in.right }
+
 func (p *planner) input(f sql.FromItem) (*input, error) {
-	in := &input{alias: f.Alias, left: f.Left, on: conjuncts(f.On)}
+	in := &input{alias: f.Alias, left: f.Left, right: f.Right, on: conjuncts(f.On)}
 	sub := f.Sub
 	if sub == nil {
 		for i := len(p.ctes) - 1; i >= 0; i-- {

@@ -129,13 +129,7 @@ func (o *Window) results(rows []WindowRow) ([]value.Row, error) {
 	for i := range out {
 		out[i] = make(value.Row, len(o.Fns))
 	}
-	peersEnd := make([]int, len(rows))
-	for i := len(rows) - 1; i >= 0; i-- {
-		peersEnd[i] = i + 1
-		if i+1 < len(rows) && rows[i+1].Peer == rows[i].Peer {
-			peersEnd[i] = peersEnd[i+1]
-		}
-	}
+	groups := peers(rows)
 	for f, fn := range o.Fns {
 		args := make([]value.Row, len(rows))
 		for i, r := range rows {
@@ -144,40 +138,30 @@ func (o *Window) results(rows []WindowRow) ([]value.Row, error) {
 				return nil, err
 			}
 		}
-		fn.fill(args, rows, peersEnd, func(i int, v value.Value) { out[i][f] = v })
+		bounds, err := o.frames(fn.Frame, rows, groups)
+		if err != nil {
+			return nil, err
+		}
+		fn.fill(args, groups, bounds, func(i int, v value.Value) { out[i][f] = v })
 	}
 	return out, nil
 }
 
-// bounds returns the frame of row i as a range of positions.
-func (fn WindowFn) bounds(i, peersEnd, n int) (int, int) {
-	if fn.Frame == nil {
-		return 0, peersEnd
-	}
-	lo := min(max(i+fn.Frame.From, 0), n)
-	return lo, max(min(i+fn.Frame.To+1, n), lo)
-}
-
-func (fn WindowFn) fill(args []value.Row, rows []WindowRow, peersEnd []int, set func(int, value.Value)) {
-	n := len(rows)
-	start, group := 0, 0 // the current peers begin at start and are the group-th
+func (fn WindowFn) fill(args []value.Row, groups []ties, bounds func(int) (int, int), set func(int, value.Value)) {
 	total, from, to := acc{sum: zero}, 0, 0
-	for i := range rows {
-		if i == 0 || rows[i].Peer != rows[i-1].Peer {
-			start = i
-			group++
-		}
+	for i := range args {
+		g := groups[i]
 		switch fn.Fn {
 		case "row_number":
 			set(i, value.OfInt(int64(i+1)))
 		case "rank":
-			set(i, value.OfInt(int64(start+1)))
+			set(i, value.OfInt(int64(g.start+1)))
 		case "dense_rank":
-			set(i, value.OfInt(int64(group)))
+			set(i, value.OfInt(int64(g.nth+1)))
 		case "lag", "lead":
 			set(i, shiftedArg(args, i, fn.Fn == "lead"))
 		case "first_value", "last_value":
-			lo, hi := fn.bounds(i, peersEnd[i], n)
+			lo, hi := bounds(i)
 			if lo == hi {
 				continue
 			}
@@ -186,8 +170,8 @@ func (fn WindowFn) fill(args []value.Row, rows []WindowRow, peersEnd []int, set 
 			}
 			set(i, args[lo][0])
 		default:
-			lo, hi := fn.bounds(i, peersEnd[i], n)
-			if lo != from {
+			lo, hi := bounds(i)
+			if lo != from || hi < to {
 				total, from, to = acc{sum: zero}, lo, lo
 			}
 			for ; to < hi; to++ {
@@ -285,7 +269,10 @@ func (st *stage) window(x *sql.Call) (Expr, error) {
 	spec += ")"
 	text := call(x.Name, fn.Args...) + spec
 	if fn.Frame != nil {
-		text += " rows " + strconv.Itoa(fn.Frame.From) + ".." + strconv.Itoa(fn.Frame.To)
+		if err := checkFrame(fn.Frame, keys); err != nil {
+			return Expr{}, err
+		}
+		text += " " + fn.Frame.Mode + " " + strconv.Itoa(fn.Frame.From) + ".." + strconv.Itoa(fn.Frame.To)
 	}
 	if e, ok := st.seen[text]; ok {
 		return e, nil

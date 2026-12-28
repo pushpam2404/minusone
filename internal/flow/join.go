@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"strings"
 
+	"github.com/pushpam2404/minusone/internal/kv"
 	"github.com/pushpam2404/minusone/internal/value"
 )
 
@@ -20,7 +21,8 @@ type Join struct {
 	L, R         Node
 	LKeys, RKeys []Expr
 	On           Expr // extra condition over the joined row; Eval may be nil
-	Left         bool
+	Left, Right  bool // keep the rows of that side that find no partner
+	LWidth       int  // only needed for Right
 	RWidth       int
 	Lookup       uint32 // table to look up instead of right state, or 0
 	NullSafe     int    // for the first this many keys, NULL equals NULL
@@ -47,9 +49,12 @@ func joinKey(exprs []Expr, row value.Row, nullSafe int) (string, bool, error) {
 	return string(b), true, nil
 }
 
+// match is a row of the right side. Only a join that keeps lonely right rows
+// stores how many partners each has.
 type match struct {
-	row value.Row
-	n   int64
+	row         value.Row
+	n, partners int64
+	key         string
 }
 
 func (j *Join) rightMatches(ctx *Ctx, key string) ([]match, error) {
@@ -59,7 +64,7 @@ func (j *Join) rightMatches(ctx *Ctx, key string) ([]match, error) {
 			return nil, err
 		}
 		row, err := value.DecodeRow(string(b))
-		return []match{{row, 1}}, err
+		return []match{{row: row, n: 1}}, err
 	}
 	var out []match
 	prefix := opPrefix(ctx, j.Op, partR) + key
@@ -71,7 +76,8 @@ func (j *Join) rightMatches(ctx *Ctx, key string) ([]match, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, match{row, count(e.Val)})
+		copies, partners := pairOf(e.Val)
+		out = append(out, match{row, copies, partners, e.Key})
 	}
 	return out, nil
 }
@@ -96,24 +102,30 @@ func (j *Join) alone(out *Delta, l value.Row, n int64) {
 	out.add(append(append(make(value.Row, 0, len(l)+j.RWidth), l...), make(value.Row, j.RWidth)...), n)
 }
 
+func (j *Join) aloneRight(out *Delta, r value.Row, n int64) {
+	out.add(append(make(value.Row, j.LWidth, j.LWidth+len(r)), r...), n)
+}
+
 type side struct {
 	keyed
 	join string
 }
 
-func (j *Join) side(out *Delta, in Delta, keys []Expr, left bool) ([]side, error) {
+// side works out the join keys. A row without one goes straight to alone, if that
+// side keeps such rows.
+func (j *Join) side(out *Delta, in Delta, keys []Expr, quiet bool, alone func(*Delta, value.Row, int64)) ([]side, error) {
 	out.Errs = append(out.Errs, in.Errs...)
 	var rows []side
 	for _, c := range consolidate(in.Rows) {
 		key, ok, err := joinKey(keys, c.Row, j.NullSafe)
-		if err != nil && !(left && j.Quiet) {
+		if err != nil && !quiet {
 			if err := out.fail(err, c.N); err != nil {
 				return nil, err
 			}
 		} else if ok {
 			rows = append(rows, side{c, key})
-		} else if left {
-			j.alone(out, c.Row, c.N)
+		} else if alone != nil {
+			alone(out, c.Row, c.N)
 		}
 	}
 	return rows, nil
@@ -131,15 +143,22 @@ func (j *Join) Step(ctx *Ctx) (Delta, error) {
 			return out, err
 		}
 	}
-	left, err := j.side(&out, dl, j.LKeys, j.Left)
+	var alone, aloneRight func(*Delta, value.Row, int64)
+	if j.Left {
+		alone = j.alone
+	}
+	if j.Right {
+		aloneRight = j.aloneRight
+	}
+	left, err := j.side(&out, dl, j.LKeys, j.Left && j.Quiet, alone)
 	if err != nil {
 		return out, err
 	}
-	right, err := j.side(&out, dr, j.RKeys, false)
+	right, err := j.side(&out, dr, j.RKeys, false, aloneRight)
 	if err != nil {
 		return out, err
 	}
-	if j.Lookup == 0 {
+	if j.Lookup == 0 && !j.Right {
 		prefix := opPrefix(ctx, j.Op, partR)
 		for _, r := range right {
 			if _, _, err := bump(ctx.Tx, prefix+r.join+r.key, r.N); err != nil {
@@ -150,20 +169,27 @@ func (j *Join) Step(ctx *Ctx) (Delta, error) {
 	if err := j.stepRight(ctx, &out, right); err != nil {
 		return out, err
 	}
-	return out, j.stepLeft(ctx, &out, left)
+	err = j.stepLeft(ctx, &out, left)
+	if j.Right {
+		// A right row comes alone first and may find its partner in the same step.
+		// What reads this must not see it, or fail on it.
+		out.Rows = Net(out.Rows)
+	}
+	return out, err
 }
 
 // stepRight joins the change on the right with the old left side. For a LEFT
 // JOIN each left row remembers how many partners it has: when that count leaves
 // or reaches zero, the row padded with NULLs goes or comes.
 func (j *Join) stepRight(ctx *Ctx, out *Delta, right []side) error {
-	byKey := map[string][]side{}
+	byKey := map[string][]int{}
 	var order []string
-	for _, r := range right {
+	partners := make([]int64, len(right)) // left rows each right row matches
+	for i, r := range right {
 		if byKey[r.join] == nil {
 			order = append(order, r.join)
 		}
-		byKey[r.join] = append(byKey[r.join], r)
+		byKey[r.join] = append(byKey[r.join], i)
 	}
 	for _, key := range order {
 		prefix := opPrefix(ctx, j.Op, partL) + key
@@ -175,26 +201,39 @@ func (j *Join) stepRight(ctx *Ctx, out *Delta, right []side) error {
 			if err != nil {
 				return err
 			}
-			copies, partners := leftState(e.Val)
-			now := partners
-			for _, r := range byKey[key] {
+			copies, before := pairOf(e.Val)
+			now := before
+			for _, i := range byKey[key] {
+				r := right[i]
 				ok, err := j.pair(out, l, r.Row, copies*r.N)
 				if err != nil {
 					return err
 				}
 				if ok {
 					now += r.N
+					partners[i] += copies
 				}
 			}
-			if !j.Left || now == partners {
+			if !j.Left || now == before {
 				continue
 			}
-			if partners == 0 {
+			if before == 0 {
 				j.alone(out, l, -copies)
 			} else if now == 0 {
 				j.alone(out, l, copies)
 			}
-			ctx.Tx.Put(e.Key, putLeftState(copies, now))
+			ctx.Tx.Put(e.Key, putPair(copies, now))
+		}
+	}
+	if !j.Right {
+		return nil
+	}
+	for i, r := range right {
+		if partners[i] == 0 {
+			j.aloneRight(out, r.Row, r.N)
+		}
+		if err := addCopies(ctx.Tx, opPrefix(ctx, j.Op, partR)+r.join+r.key, r.N, partners[i]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -213,40 +252,58 @@ func (j *Join) stepLeft(ctx *Ctx, out *Delta, left []side) error {
 			if err != nil {
 				return err
 			}
-			if ok {
-				partners[i] += r.n
+			if !ok {
+				continue
 			}
+			partners[i] += r.n
+			if !j.Right {
+				continue
+			}
+			now := r.partners + l.N
+			if r.partners == 0 {
+				j.aloneRight(out, r.row, -r.n)
+			} else if now == 0 {
+				j.aloneRight(out, r.row, r.n)
+			}
+			ctx.Tx.Put(r.key, putPair(r.n, now))
 		}
 		if j.Left && partners[i] == 0 {
 			j.alone(out, l.Row, l.N)
 		}
 	}
 	for i, l := range left {
-		key := prefix + l.join + l.key
-		b, _, err := ctx.Tx.Get(key)
-		if err != nil {
+		if err := addCopies(ctx.Tx, prefix+l.join+l.key, l.N, partners[i]); err != nil {
 			return err
-		}
-		copies, _ := leftState(b)
-		if copies += l.N; copies == 0 {
-			ctx.Tx.Delete(key)
-		} else {
-			ctx.Tx.Put(key, putLeftState(copies, partners[i]))
 		}
 	}
 	return nil
 }
 
-func leftState(b []byte) (copies, partners int64) {
-	copies, w := binary.Varint(b)
-	if w > 0 {
-		partners, _ = binary.Varint(b[w:])
+// addCopies changes how often a row is there and notes its number of partners.
+func addCopies(tx *kv.Tx, key string, n, partners int64) error {
+	b, _, err := tx.Get(key)
+	if err != nil {
+		return err
 	}
-	return copies, partners
+	copies, _ := pairOf(b)
+	if copies += n; copies == 0 {
+		tx.Delete(key)
+	} else {
+		tx.Put(key, putPair(copies, partners))
+	}
+	return nil
 }
 
-func putLeftState(copies, partners int64) []byte {
-	return binary.AppendVarint(binary.AppendVarint(nil, copies), partners)
+func pairOf(b []byte) (first, second int64) {
+	first, w := binary.Varint(b)
+	if w > 0 {
+		second, _ = binary.Varint(b[w:])
+	}
+	return first, second
+}
+
+func putPair(first, second int64) []byte {
+	return binary.AppendVarint(binary.AppendVarint(nil, first), second)
 }
 
 func (j *Join) Describe() (string, []Node) {
@@ -255,8 +312,13 @@ func (j *Join) Describe() (string, []Node) {
 		on = append(on, j.LKeys[i].Text+" = "+j.RKeys[i].Text)
 	}
 	s := "Join"
-	if j.Left {
+	switch {
+	case j.Left && j.Right:
+		s = "Full join"
+	case j.Left:
 		s = "Left join"
+	case j.Right:
+		s = "Right join"
 	}
 	if len(on) > 0 {
 		s += " on " + strings.Join(on, " and ")

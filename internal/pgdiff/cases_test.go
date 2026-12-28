@@ -109,6 +109,63 @@ select strpos('hello', 'l'), strpos('hello', ''), strpos('é1', '1'), starts_wit
 select concat('a', null, 1, true, 2.50), concat(null), sign(-3), sign(2.5), sign(-0.0), mod(7, -3), mod(7.5, 2), trunc(-2.7), trunc(2.789, 2)
 select substring('a', 1, -1)
 select id, concat(t, '-', id, '-', n) from r
+select r.id, s.id from r right join s on r.a = s.a
+select r.id, s.id from r full join s on r.a = s.a
+select r.id, s.id from r right join s on r.a = s.a and r.b > 1
+select r.id, s.id from r right join s on r.a = s.a where r.id is null
+select r.id, s.id from r right join s on r.a = s.a where s.b > 1 and r.b is null
+select r.id, s.id, k.b from r join k on r.a = k.a full join s on s.id = k.b
+select r.id, s.id, k.b from r right join s on r.id = s.id left join k on k.a = r.a
+select r.id, s.id, k.b from r left join s on r.id = s.id right join k on k.a = s.a
+select r.id, s.id, k.b from r right join s on r.id = s.id join k on k.a = r.a
+select id from r right join s using (id)
+select * from r right join s using (id, a)
+select * from r full join s using (id)
+select * from r full join s using (a, id)
+select id, r.id, s.id from r full join s using (id) where id > 1
+select id, count(*) from r full join s using (id) group by id
+select id, a, b from r full join s using (id, a, b) full join k using (a, b)
+select * from r natural join s
+select * from r natural left join s
+select * from r natural right join k
+select * from r natural full join k
+select * from (select id as x from r) x natural join s
+select r.t, count(s.id), count(*) from r full join s on r.t = s.t group by r.t
+select id from r where exists (select 1 from s full join k on s.a = k.a where s.id = 1)
+select a from r except select a from s
+select a from r except all select a from s
+select a from r intersect select a from s
+select a from k intersect all select a from r
+select a from r union select a from s except select a from k
+select a from r union all select a from s intersect select a from k
+select a from r except (select a from s union select a from k)
+(select a from r order by id limit 2) union all (select a from s order by id limit 1)
+select a, t from r except select a, null from s order by 1 nulls first, 2
+select id from r where a in (select a from s intersect select a from k)
+select distinct on (t) t, id from r order by t, id
+select distinct on (t) id, a from r order by t, a desc nulls last, id
+select distinct on (t, a) id from r order by a, t, id desc
+select distinct on (1) t, id from r order by 1, id limit 2
+select distinct on (x) a + 1 as x, id from r order by x desc, id
+select distinct on (t) t, count(*) from r group by t, a order by t, count(*), a
+select distinct on (t) id from r order by id
+select id, sum(a) over w, rank() over (w order by a) from r window w as (partition by t)
+select id, sum(a) over w from r window v as (partition by t), w as (v order by id)
+select id, row_number() over w from r window w as (order by id) order by sum(a) over w, id
+select id, sum(a) over nope from r
+select id, sum(a) over (order by a range between unbounded preceding and current row) from r
+select id, sum(a) over (order by a range between current row and unbounded following) from r
+select id, sum(b) over (order by a range between 1 preceding and 1 following) from r
+select id, sum(b) over (order by a desc range between 1 preceding and 1 following) from r
+select id, count(*) over (order by a nulls first range between 1 preceding and unbounded following) from r
+select id, count(*) over (order by a range between unbounded preceding and 1 preceding) from r
+select id, count(*) over (order by n range between 2 following and 8 following) from r
+select id, first_value(a) over (order by a groups between 1 preceding and 1 following) from r
+select id, count(*) over (order by a groups 1 preceding), sum(b) over (partition by t order by a groups between 1 following and unbounded following) from r
+select id, at + interval '1 day', at - interval '1 month', at + interval '1 year 2 hours 30 minutes' from r
+select timestamptz '2026-01-31 10:00:00+00' + interval '1 month', timestamptz '2024-02-29 00:00:00+00' - interval '1 year', timestamptz '2026-03-31 00:00:00+00' - interval '1 mon 12:30:00'
+select now() > timestamptz '2026-01-01 00:00:00+00', now() - interval '1 day' < now()
+select id from r where at < now() - interval '1 day'
 `), "\n")
 
 func TestCases(t *testing.T) {
@@ -152,7 +209,7 @@ create table k (a int, b bigint)`)
 			mine, theirs := p.ask(q)
 			// A UNION in a correlated subquery is refused with a clear message.
 			if code(mine.err) == "0A000" {
-				if !strings.Contains(q, "union all select 1)") {
+				if !strings.Contains(q, "union all select 1)") && !strings.Contains(q, "exists (select 1 from s full join") {
 					t.Errorf("%s: %s\n  refused: %v", step, q, mine)
 				}
 				continue

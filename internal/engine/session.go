@@ -2,7 +2,6 @@ package engine
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -103,14 +102,11 @@ func (s *Session) exec(stmt sql.Statement) (*Result, error) {
 func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 	switch stmt := stmt.(type) {
 	case *sql.Insert:
-		n, err := w.insert(stmt)
-		return &Result{Tag: fmt.Sprintf("INSERT 0 %d", n)}, err
+		return w.dml(func() (*Result, error) { return w.insert(stmt) })
 	case *sql.Update:
-		n, err := w.update(stmt)
-		return &Result{Tag: fmt.Sprintf("UPDATE %d", n)}, err
+		return w.dml(func() (*Result, error) { return w.update(stmt) })
 	case *sql.Delete:
-		n, err := w.delete(stmt)
-		return &Result{Tag: fmt.Sprintf("DELETE %d", n)}, err
+		return w.dml(func() (*Result, error) { return w.delete(stmt) })
 	case *sql.CreateTable:
 		return &Result{Tag: "CREATE TABLE"}, w.CreateTable(stmt, "")
 	case *sql.CreateView:
@@ -122,6 +118,16 @@ func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 		return &Result{Tag: "DROP TABLE"}, w.Drop(stmt)
 	}
 	panic("unreachable")
+}
+
+// dml runs one statement and then checks the foreign keys it may have broken.
+func (w *Writer) dml(run func() (*Result, error)) (*Result, error) {
+	w.added, w.removed = nil, nil
+	r, err := run()
+	if err == nil {
+		err = w.enforce()
+	}
+	return r, err
 }
 
 func (s *Session) commit() (*Result, error) {
@@ -168,9 +174,30 @@ func (s *Session) Describe(stmt sql.Statement) ([]flow.Column, error) {
 			return nil, err
 		}
 		return r.Columns, nil
+	case *sql.Insert:
+		return s.returning(stmt.Table, stmt.Returning)
+	case *sql.Update:
+		return s.returning(stmt.Table, stmt.Returning)
+	case *sql.Delete:
+		return s.returning(stmt.Table, stmt.Returning)
 	}
 	return nil, nil
 }
+
+func (s *Session) returning(table string, items []sql.SelectItem) ([]flow.Column, error) {
+	if items == nil {
+		return nil, nil
+	}
+	r, err := s.catalog().target(table)
+	if err != nil {
+		return nil, err
+	}
+	cols, _, err := flow.Compile(items, scopeOf(r))
+	return cols, err
+}
+
+// Relations lists the tables and views this session can see, in creation order.
+func (s *Session) Relations() []*flow.Relation { return s.catalog().all() }
 
 var settings = map[string]string{
 	"server_version":                "17.0",

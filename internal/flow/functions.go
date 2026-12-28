@@ -143,8 +143,15 @@ func (b *binder) call(x *sql.Call) (Expr, error) {
 			return Expr{}, unknown
 		}
 		return arithmetic("%", args[0], args[1])
-	case "now", "random", "clock_timestamp", "statement_timestamp", "transaction_timestamp":
+	case "now":
+		if len(args) == 1 {
+			return args[0], nil
+		}
+		fallthrough
+	case "random", "clock_timestamp", "statement_timestamp", "transaction_timestamp":
 		return Expr{}, errAt(x.Pos, sql.CodeUnsupported, "%s() is not supported: a view must depend on its tables alone, so send the value from the client", x.Name)
+	case "+ interval":
+		return addInterval(args, text, unknown)
 	case "abs":
 		if len(args) != 1 || !numeric(args[0]) {
 			return Expr{}, unknown

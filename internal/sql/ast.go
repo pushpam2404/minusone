@@ -32,6 +32,8 @@ const (
 	CodeGrouping      = "42803"
 	CodeUnique        = "23505"
 	CodeNotNull       = "23502"
+	CodeForeignKey    = "23503"
+	CodeCheck         = "23514"
 	CodeDivByZero     = "22012"
 	CodeOutOfRange    = "22003"
 	CodeBadText       = "22P02"
@@ -58,11 +60,22 @@ type (
 		Name    string
 		Type    value.Type
 		NotNull bool
+		Default string // the expression as written, or empty
 	}
 	CreateTable struct {
-		Name    string
-		Columns []ColumnDef
-		Key     []string
+		Name       string
+		Columns    []ColumnDef
+		Key        []string
+		Uniques    [][]string
+		Checks     []string // conditions as written
+		References []Reference
+	}
+	// Reference is a foreign key. No Key means the primary key of Table.
+	Reference struct {
+		Columns  []string
+		Table    string
+		Key      []string
+		OnDelete string // "cascade", "set null" or empty to refuse
 	}
 	CreateView struct {
 		Name  string
@@ -75,9 +88,18 @@ type (
 		IfExists bool
 	}
 	Insert struct {
-		Table   string
+		Table     string
+		Columns   []string
+		Rows      [][]Expr
+		Query     *Query // INSERT ... SELECT, instead of Rows
+		Conflict  *Conflict
+		Returning []SelectItem
+	}
+	// Conflict is ON CONFLICT. Without Set the new row is skipped.
+	Conflict struct {
 		Columns []string
-		Rows    [][]Expr
+		Set     []Assignment
+		Where   Expr
 	}
 	Assignment struct {
 		Column string
@@ -87,10 +109,13 @@ type (
 		Table string
 		Set   []Assignment
 		Where Expr
+
+		Returning []SelectItem
 	}
 	Delete struct {
-		Table string
-		Where Expr
+		Table     string
+		Where     Expr
+		Returning []SelectItem
 	}
 	Begin    struct{}
 	Commit   struct{}
@@ -119,10 +144,13 @@ func (*Explain) statement()     {}
 func (*Subscribe) statement()   {}
 func (*Query) statement()       {}
 
-// Query is one or more SELECTs glued by UNION ALL, plus ordering.
+// Query is one or more SELECTs glued by UNION ALL, plus ordering. When Op is
+// "except" or "intersect" there are two of them, combined by that.
 type Query struct {
 	With    []CTE
 	Selects []*Select
+	Op      string
+	All     bool // EXCEPT ALL, INTERSECT ALL
 	OrderBy []OrderItem
 	Limit   Expr
 	Offset  Expr
@@ -140,12 +168,14 @@ type OrderItem struct {
 }
 
 type Select struct {
-	Distinct bool
-	Items    []SelectItem
-	From     []FromItem // the first has no join kind
-	Where    Expr
-	GroupBy  []Expr
-	Having   Expr
+	Distinct   bool
+	DistinctOn []Expr
+	Items      []SelectItem
+	From       []FromItem // the first has no join kind
+	Where      Expr
+	GroupBy    []Expr
+	Having     Expr
+	Windows    map[string]*Window
 }
 
 // SelectItem is an expression, or * when Expr is nil.
@@ -159,9 +189,11 @@ type FromItem struct {
 	Table string
 	Sub   *Query
 	Alias string
-	Left  bool // LEFT JOIN; otherwise inner
-	On    Expr
-	Using []string // instead of On
+	// LEFT JOIN, RIGHT JOIN, both for FULL JOIN, neither for an inner one.
+	Left, Right bool
+	On          Expr
+	Using       []string // instead of On
+	Natural     bool     // USING every name the two sides share
 }
 
 // Expr is a scalar or aggregate expression.
@@ -205,8 +237,10 @@ type (
 		X, Pattern Expr
 		Fold       bool
 	}
-	When struct{ Cond, Then Expr }
-	Case struct {
+	// Default is DEFAULT in place of a value.
+	Default struct{}
+	When    struct{ Cond, Then Expr }
+	Case    struct {
 		Whens []When
 		Else  Expr
 	}
@@ -226,13 +260,19 @@ type (
 
 // Window is what follows OVER.
 type Window struct {
+	Name      string // of the window in the WINDOW clause this one starts from
+	Whole     bool   // OVER name, without parentheses
 	Partition []Expr
 	OrderBy   []OrderItem
 	Frame     *Frame // nil is the default frame
 }
 
-// Frame is ROWS BETWEEN From AND To, relative to the current row.
-type Frame struct{ From, To int }
+// Frame is BETWEEN From AND To relative to the current row, counted by Mode:
+// "rows", "groups" of ties, or "range" of the ORDER BY value.
+type Frame struct {
+	Mode     string
+	From, To int
+}
 
 // Unbounded reaches past the end of any partition.
 const Unbounded = 1 << 40
@@ -249,6 +289,7 @@ func (*Cast) expr()    {}
 func (*Call) expr()    {}
 func (*Exists) expr()  {}
 func (*Scalar) expr()  {}
+func (*Default) expr() {}
 
 // Children returns the expressions directly inside x. The queries of subqueries
 // are not looked into.

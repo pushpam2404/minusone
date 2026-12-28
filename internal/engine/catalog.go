@@ -86,6 +86,9 @@ func loadCatalog(s flow.Reader) (*catalog, error) {
 				return nil, err
 			}
 		}
+		if err := prepareChecks(r); err != nil {
+			return nil, err
+		}
 		c = c.with(r)
 	}
 	if b, _, err := s.Get(layoutKey); err != nil || len(c.byID) > 0 && string(b) != layout {
@@ -121,16 +124,11 @@ func (w *Writer) register(r *flow.Relation) error {
 		}
 		seen[c.Name] = true
 	}
-	id, err := nextID(w.tx)
-	if err != nil {
-		return err
-	}
-	r.ID = id
 	def, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	w.tx.Put(catalogKey(id), def)
+	w.tx.Put(catalogKey(r.ID), def)
 	w.tx.Put(layoutKey, []byte(layout))
 	w.cat = w.cat.with(r)
 	return nil
@@ -153,6 +151,14 @@ func (w *Writer) CreateTable(s *sql.CreateTable, origin string) error {
 		r.Columns[i].NotNull = true
 		r.Key = append(r.Key, i)
 	}
+	id, err := nextID(w.tx)
+	if err != nil {
+		return err
+	}
+	r.ID = id // known before the constraints, which may point back here
+	if err := w.constrain(r, s); err != nil {
+		return err
+	}
 	return w.register(r)
 }
 
@@ -167,6 +173,9 @@ func (w *Writer) CreateView(name, text string, q *sql.Query) error {
 	}
 	r := &flow.Relation{Name: name, Text: text, Columns: plan.Columns, Plan: plan}
 	if err := w.settle(); err != nil {
+		return err
+	}
+	if r.ID, err = nextID(w.tx); err != nil {
 		return err
 	}
 	if err := w.register(r); err != nil {
@@ -199,6 +208,11 @@ func (w *Writer) Drop(s *sql.Drop) error {
 	for _, v := range w.cat.views {
 		if slices.Contains(v.Plan.Reads, r.ID) {
 			return sql.Errorf(sql.CodeDependent, "cannot drop %q because view %q reads it", r.Name, v.Name)
+		}
+	}
+	for _, o := range w.cat.all() {
+		if o != r && slices.ContainsFunc(o.References, func(f flow.Reference) bool { return f.Table == r.ID }) {
+			return sql.Errorf(sql.CodeDependent, "cannot drop %q because table %q refers to it", r.Name, o.Name)
 		}
 	}
 	if err := w.settle(); err != nil {

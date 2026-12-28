@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -82,6 +83,8 @@ type Writer struct {
 	base   map[uint32][]flow.Change // table changes the views have not seen
 	views  map[uint32]flow.Delta    // net view changes, for subscribers
 	tables map[uint32][]flow.Change
+
+	added, removed []touched // by the current statement
 
 	loadChunk int
 }
@@ -306,15 +309,6 @@ func (w *Writer) change(r *flow.Relation, row value.Row, n int64) {
 	w.base[r.ID] = append(w.base[r.ID], flow.Change{Row: row, N: n})
 }
 
-func check(r *flow.Relation, row value.Row) error {
-	for i, c := range r.Columns {
-		if c.NotNull && row[i].IsNull() {
-			return sql.Errorf(sql.CodeNotNull, "null value in column %q of relation %q violates not-null constraint", c.Name, r.Name)
-		}
-	}
-	return nil
-}
-
 // Insert adds a row and refuses a key that exists.
 func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 	if err := check(r, row); err != nil {
@@ -322,6 +316,9 @@ func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 	}
 	key := rowKey(r, row)
 	if r.Counted() {
+		if err := w.reindex(r, key, row, 1); err != nil {
+			return err
+		}
 		w.change(r, row, 1)
 		return flow.Count(w.tx, key, 1)
 	}
@@ -331,6 +328,9 @@ func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 	}
 	if old != nil {
 		return sql.Errorf(sql.CodeUnique, "duplicate key value violates the primary key of %q", r.Name)
+	}
+	if err := w.reindex(r, key, row, 1); err != nil {
+		return err
 	}
 	w.tx.Put(key, value.AppendRow(nil, row))
 	w.change(r, row, 1)
@@ -342,11 +342,17 @@ func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 func (w *Writer) Delete(r *flow.Relation, row value.Row) error {
 	key := rowKey(r, row)
 	if r.Counted() {
+		if err := w.reindex(r, key, row, -1); err != nil {
+			return err
+		}
 		w.change(r, row, -1)
 		return flow.Count(w.tx, key, -1)
 	}
 	old, err := w.get(r, key)
 	if err != nil || old == nil {
+		return err
+	}
+	if err := w.reindex(r, key, old, -1); err != nil {
 		return err
 	}
 	w.tx.Delete(key)
@@ -362,18 +368,28 @@ func (w *Writer) Set(r *flow.Relation, row value.Row) error {
 	return w.Insert(r, row)
 }
 
-// Truncate removes every row.
+// Truncate removes every row of a table that follows a source. Those have a key
+// and no constraints.
 func (w *Writer) Truncate(r *flow.Relation) error {
+	_, err := w.truncate(r, math.MaxInt)
+	return err
+}
+
+func (w *Writer) truncate(r *flow.Relation, most int) (removed int, err error) {
 	for e, err := range w.tx.Scan(flow.TablePrefix(r.ID)) {
 		if err != nil {
-			return err
+			return removed, err
 		}
+		if removed == most {
+			return removed, nil
+		}
+		removed++
 		row, err := value.DecodeRow(string(e.Val))
 		if err != nil {
-			return err
+			return removed, err
 		}
 		w.tx.Delete(e.Key)
 		w.change(r, row, -1)
 	}
-	return nil
+	return removed, nil
 }

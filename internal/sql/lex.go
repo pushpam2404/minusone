@@ -37,9 +37,15 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 var operators = []string{"<=", ">=", "<>", "!=", "||", "::", "<", ">", "=", "+", "-", "*", "/", "%", "(", ")", ",", ".", ";"}
 
+// maxTokens keeps a message of tiny tokens from taking many times its size in memory.
+const maxTokens = 4_000_000
+
 func lex(s string) ([]token, error) {
 	var out []token
 	for i := 0; i < len(s); {
+		if len(out) == maxTokens {
+			return nil, Errorf("54000", "statement has more than %d words and symbols, split it up", maxTokens)
+		}
 		c, start := s[i], i
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':

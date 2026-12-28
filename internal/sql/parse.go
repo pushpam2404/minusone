@@ -1,8 +1,8 @@
 package sql
 
 import (
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pushpam2404/minusone/internal/value"
 )
@@ -15,6 +15,9 @@ type parser struct {
 	depth    int
 	maxParam int
 	uses     map[int][]*Literal // where each parameter appears
+	kept     bool               // inside a view, where now() has no fixed answer
+	clock    int64              // now, in microseconds
+	windows  []*Window          // those that name another one, until it is known
 }
 
 // Parse reads every statement in src.
@@ -44,21 +47,51 @@ func ParseUses(src string) ([]Statement, map[int][]*Literal, error) {
 	return out, p.uses, nil
 }
 
-func parse(src string, params []value.Value) (out []Statement, p *parser, err error) {
+// ParseExpr reads one expression, as stored for a CHECK.
+func ParseExpr(src string) (Expr, error) { return parseExpr(src, true) }
+
+// ParseExprNow reads a column default. now() becomes the current time.
+func ParseExprNow(src string) (Expr, error) { return parseExpr(src, false) }
+
+func parseExpr(src string, kept bool) (x Expr, err error) {
+	p, err := newParser(src, nil)
+	if err != nil {
+		return nil, err
+	}
+	p.kept = kept
+	defer recoverError(&err)
+	x = p.expression()
+	if p.peek().kind != tEOF {
+		p.unexpected()
+	}
+	return x, nil
+}
+
+// recoverError turns the panic of a parser into an error.
+func recoverError(err *error) {
+	if r := recover(); r != nil {
+		e, ok := r.(*Error)
+		if !ok {
+			panic(r)
+		}
+		*err = e
+	}
+}
+
+func newParser(src string, params []value.Value) (*parser, error) {
 	toks, err := lex(src)
+	if err != nil {
+		return nil, err
+	}
+	return &parser{src: src, toks: toks, params: params, uses: map[int][]*Literal{}, clock: time.Now().UnixMicro()}, nil
+}
+
+func parse(src string, params []value.Value) (out []Statement, p *parser, err error) {
+	p, err = newParser(src, params)
 	if err != nil {
 		return nil, nil, err
 	}
-	p = &parser{src: src, toks: toks, params: params, uses: map[int][]*Literal{}}
-	defer func() {
-		if r := recover(); r != nil {
-			e, ok := r.(*Error)
-			if !ok {
-				panic(r)
-			}
-			out, err = nil, e
-		}
-	}()
+	defer recoverError(&err)
 	for {
 		for p.op(";") {
 		}
@@ -151,9 +184,9 @@ func (p *parser) need(words ...string) {
 var reserved = map[string]bool{}
 
 func init() {
-	for _, w := range strings.Fields(`all and as asc between by case cast create cross desc distinct else end
-		except false fetch for from full group having in inner intersect into is join left like ilike limit
-		natural not null offset on or order right select set table then true union using values when where with window`) {
+	for _, w := range strings.Fields(`all and as asc between by case cast check constraint create cross default desc distinct else end
+		except false fetch for from full group foreign having in inner intersect into is join left like ilike limit
+		natural not null offset on or order primary references returning right select set table then true union unique using values when where with window`) {
 		reserved[w] = true
 	}
 }
@@ -197,16 +230,16 @@ func parens[T any](p *parser, item func() T) []T {
 
 func (p *parser) statement() Statement {
 	switch {
-	case p.is(tWord, "select") || p.is(tWord, "with"):
+	case p.startsQuery(p.i) || p.is(tOp, "("):
 		return p.query()
 	case p.word("create", "table"):
 		return p.createTable()
 	case p.word("create", "materialized", "view") || p.word("create", "view"):
 		v := &CreateView{Name: p.relation()}
 		p.need("as")
-		from := p.peek().pos
-		v.Query = p.query()
-		v.Text = strings.TrimSpace(p.src[from:p.peek().pos])
+		p.kept = true
+		v.Text = p.source(func() { v.Query = p.query() })
+		p.kept = false
 		return v
 	case p.word("drop"):
 		d := &Drop{}
@@ -219,33 +252,22 @@ func (p *parser) statement() Statement {
 		d.Name = p.relation()
 		return d
 	case p.word("insert", "into"):
-		s := &Insert{Table: p.relation()}
-		if p.is(tOp, "(") {
-			s.Columns = parens(p, p.name)
-		}
-		if !p.word("values") {
-			p.unsupported("INSERT without VALUES")
-		}
-		s.Rows = list(p, func() []Expr { return parens(p, p.expression) })
-		return s
+		return p.insert()
 	case p.word("update"):
 		s := &Update{Table: p.relation()}
 		p.need("set")
-		s.Set = list(p, func() Assignment {
-			a := Assignment{Column: p.name()}
-			p.needOp("=")
-			a.Value = p.expression()
-			return a
-		})
+		s.Set = p.assignments()
 		if p.word("where") {
 			s.Where = p.expression()
 		}
+		s.Returning = p.returning()
 		return s
 	case p.word("delete", "from"):
 		s := &Delete{Table: p.relation()}
 		if p.word("where") {
 			s.Where = p.expression()
 		}
+		s.Returning = p.returning()
 		return s
 	case p.word("begin"), p.word("start", "transaction"):
 		p.skipStatement()
@@ -266,6 +288,8 @@ func (p *parser) statement() Statement {
 		}
 		return s
 	case p.word("explain"):
+		p.kept = true
+		defer func() { p.kept = false }()
 		return &Explain{Query: p.query()}
 	case p.word("subscribe"):
 		p.word("to")
@@ -278,246 +302,5 @@ func (p *parser) statement() Statement {
 func (p *parser) skipStatement() {
 	for p.peek().kind != tEOF && !p.is(tOp, ";") {
 		p.i++
-	}
-}
-
-func (p *parser) createTable() Statement {
-	t := &CreateTable{Name: p.relation()}
-	parens(p, func() struct{} {
-		if p.word("primary", "key") {
-			if t.Key != nil {
-				panic(Errorf(CodeSyntax, "multiple primary keys for table %q", t.Name))
-			}
-			t.Key = parens(p, p.name)
-			return struct{}{}
-		}
-		c := ColumnDef{Name: p.name(), Type: p.typeName()}
-		for {
-			switch {
-			case p.word("primary", "key"):
-				if t.Key != nil {
-					panic(Errorf(CodeSyntax, "multiple primary keys for table %q", t.Name))
-				}
-				t.Key = []string{c.Name}
-			case p.word("not", "null"):
-				c.NotNull = true
-			case p.word("null"):
-			case p.is(tWord, "default"), p.is(tWord, "references"), p.is(tWord, "check"), p.is(tWord, "unique"):
-				p.unsupported(strings.ToUpper(p.peek().text) + " on a column")
-			default:
-				t.Columns = append(t.Columns, c)
-				return struct{}{}
-			}
-		}
-	})
-	return t
-}
-
-func (p *parser) typeName() value.Type {
-	t := p.next()
-	if t.kind != tWord {
-		p.i--
-		p.unexpected()
-	}
-	switch t.text {
-	case "int", "integer", "int4", "smallint", "int2":
-		return value.Int4
-	case "bigint", "int8":
-		return value.Int8
-	case "bool", "boolean":
-		return value.BoolType
-	case "text", "varchar":
-		if p.is(tOp, "(") {
-			p.unsupported("a length limit on text")
-		}
-		return value.TextType
-	case "timestamptz":
-		return value.TimeType
-	case "timestamp":
-		if p.word("with", "time", "zone") {
-			return value.TimeType
-		}
-		p.i--
-		p.unsupported("timestamp without time zone")
-	case "numeric", "decimal":
-		if !p.is(tOp, "(") {
-			p.unsupported("numeric without a precision, write numeric(12,2)")
-		}
-		mods := parens(p, p.integer)
-		if len(mods) == 1 {
-			mods = append(mods, 0)
-		}
-		if len(mods) != 2 || mods[0] < 1 || mods[0] > 1000 || mods[1] > mods[0] {
-			panic(Errorf(CodeSyntax, "numeric precision and scale are out of range"))
-		}
-		return value.Type{Kind: value.Numeric, Mod: mods[1], Prec: mods[0]}
-	}
-	p.i--
-	p.unsupported("type " + t.text)
-	return value.Type{}
-}
-
-func (p *parser) integer() int {
-	n, err := strconv.Atoi(p.peek().text)
-	if err != nil || p.peek().kind != tNumber {
-		p.unexpected()
-	}
-	p.i++
-	return n
-}
-
-func (p *parser) query() *Query {
-	p.enter()
-	defer p.leave()
-	q := &Query{}
-	if p.word("with") {
-		q.With = list(p, func() CTE {
-			c := CTE{Name: p.name()}
-			p.need("as")
-			p.needOp("(")
-			c.Query = p.query()
-			p.needOp(")")
-			return c
-		})
-	}
-	q.Selects = append(q.Selects, p.selectBody())
-	for n := 0; p.word("union"); {
-		p.link(&n)
-		all := p.word("all")
-		q.Selects = append(q.Selects, p.selectBody())
-		if !all {
-			// a UNION b is SELECT DISTINCT * FROM (a UNION ALL b).
-			both := FromItem{Sub: &Query{Selects: q.Selects}, Alias: "union"}
-			q.Selects = []*Select{{Distinct: true, Items: []SelectItem{{}}, From: []FromItem{both}}}
-		}
-	}
-	if p.is(tWord, "except") || p.is(tWord, "intersect") {
-		p.unsupported(strings.ToUpper(p.peek().text))
-	}
-	if p.word("order", "by") {
-		q.OrderBy = p.orderList()
-	}
-	for {
-		switch {
-		case q.Limit == nil && p.word("limit"):
-			if !p.word("all") {
-				q.Limit = p.expression()
-			}
-		case q.Offset == nil && p.word("offset"):
-			q.Offset = p.expression()
-		default:
-			return q
-		}
-	}
-}
-
-func (p *parser) orderList() []OrderItem {
-	return list(p, func() OrderItem {
-		o := OrderItem{Expr: p.expression()}
-		if p.word("desc") {
-			o.Desc, o.NullsFirst = true, true
-		} else {
-			p.word("asc")
-		}
-		if p.word("nulls", "first") {
-			o.NullsFirst = true
-		} else if p.word("nulls", "last") {
-			o.NullsFirst = false
-		}
-		return o
-	})
-}
-
-func (p *parser) selectBody() *Select {
-	p.need("select")
-	s := &Select{Distinct: p.word("distinct")}
-	if s.Distinct && p.is(tWord, "on") {
-		p.unsupported("DISTINCT ON")
-	}
-	s.Items = list(p, p.selectItem)
-	if p.word("from") {
-		s.From = append(s.From, p.fromItem())
-		p.joins(s)
-	}
-	if p.word("where") {
-		s.Where = p.expression()
-	}
-	if p.word("group", "by") {
-		s.GroupBy = list(p, p.expression)
-	}
-	if p.word("having") {
-		s.Having = p.expression()
-	}
-	if p.is(tWord, "window") {
-		p.unsupported("WINDOW")
-	}
-	return s
-}
-
-func (p *parser) selectItem() SelectItem {
-	if p.op("*") {
-		return SelectItem{}
-	}
-	if t := p.peek(); (t.kind == tWord || t.kind == tQuoted) && p.i+2 < len(p.toks) &&
-		p.toks[p.i+1] == (token{tOp, ".", p.toks[p.i+1].pos}) && p.toks[p.i+2].text == "*" && p.toks[p.i+2].kind == tOp {
-		p.i += 3
-		return SelectItem{Table: t.text}
-	}
-	it := SelectItem{Expr: p.expression()}
-	if p.word("as") {
-		t := p.next()
-		if t.kind != tWord && t.kind != tQuoted {
-			p.i--
-			p.unexpected()
-		}
-		it.Alias = t.text
-	} else if t := p.peek(); t.kind == tQuoted || t.kind == tWord && !reserved[t.text] {
-		it.Alias = p.name()
-	}
-	return it
-}
-
-func (p *parser) fromItem() FromItem {
-	var f FromItem
-	if p.op("(") {
-		f.Sub = p.query()
-		p.needOp(")")
-	} else {
-		f.Table = p.relation()
-		f.Alias = f.Table
-	}
-	if p.word("as") {
-		f.Alias = p.name()
-	} else if t := p.peek(); t.kind == tQuoted || t.kind == tWord && !reserved[t.text] {
-		f.Alias = p.name()
-	}
-	if f.Alias == "" {
-		panic(Errorf(CodeSyntax, "subquery in FROM must have an alias"))
-	}
-	return f
-}
-
-func (p *parser) joins(s *Select) {
-	for {
-		switch {
-		case p.op(","), p.word("cross", "join"):
-			s.From = append(s.From, p.fromItem())
-			continue
-		case p.is(tWord, "right"), p.is(tWord, "full"), p.is(tWord, "natural"):
-			p.unsupported(strings.ToUpper(p.peek().text) + " JOIN")
-		}
-		left := p.word("left", "outer", "join") || p.word("left", "join")
-		if !left && !p.word("inner", "join") && !p.word("join") {
-			return
-		}
-		f := p.fromItem()
-		f.Left = left
-		if p.word("using") {
-			f.Using = parens(p, p.name)
-		} else {
-			p.need("on")
-			f.On = p.expression()
-		}
-		s.From = append(s.From, f)
 	}
 }

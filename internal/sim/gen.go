@@ -259,40 +259,6 @@ func (g *Gen) subquery(sc scope, k value.Kind, depth int) string {
 	return "(select " + pick(g, "min", "max") + "(" + c + ") from " + from + where + ")"
 }
 
-// window writes a window function. Where ties would let the answer vary, every
-// column takes part in the order.
-func (g *Gen) window(sc scope) (string, value.Kind) {
-	over := "over ("
-	if g.chance(2) {
-		over += "partition by " + g.expr(sc, pick(g, kinds...), 0) + " "
-	}
-	k := pick(g, value.Int, value.Numeric, value.Text, value.Time)
-	order := "order by " + g.expr(sc, k, 0) + pick(g, "", " desc", " nulls first", " desc nulls last")
-	arg := g.expr(sc, k, 1)
-	switch g.rng.IntN(3) {
-	case 0:
-		return pick(g, "rank()", "dense_rank()", "count(*)") + " " + over + order + ")", value.Int
-	case 1:
-		if g.chance(3) {
-			order = ""
-		}
-		return pick(g, "min", "max") + "(" + arg + ") " + over + order + ")", k
-	}
-	for _, c := range sc {
-		order += ", " + c.name
-	}
-	if g.chance(2) {
-		return pick(g, "lag", "lead") + "(" + arg + pick(g, "", ", 1", ", 2") + ") " + over + order + ")", k
-	}
-	frame := pick(g, "", " rows 1 preceding", " rows between 1 preceding and 2 following",
-		" rows between current row and unbounded following", " rows between unbounded preceding and 1 preceding")
-	if g.chance(2) {
-		return pick(g, "first_value", "last_value", "min") + "(" + arg + ") " + over + order + frame + ")", k
-	}
-	n := g.expr(sc, value.Int, 0)
-	return pick(g, "row_number()", "count(*)", "count("+n+")") + " " + over + order + ")", value.Int
-}
-
 func (g *Gen) name(prefix string) string {
 	g.alias++
 	return fmt.Sprintf("%s%d", prefix, g.alias)
@@ -352,7 +318,12 @@ func (g *Gen) query(depth int) (string, []column, int) {
 			}
 		}
 		both := append(append(scope{}, sc...), rsc...)
-		if g.chance(3) {
+		kind := pick(g, " join ", " join ", " left join ", " left join ", " right join ", " full join ")
+		if len(on) == 0 && kind == " full join " {
+			kind = " left join "
+		}
+		// Postgres can only do a FULL JOIN on plain equalities.
+		if kind != " full join " && g.chance(3) {
 			g.flat = true
 			on = append(on, g.expr(both, value.Bool, 1))
 			g.flat = false
@@ -361,8 +332,8 @@ func (g *Gen) query(depth int) (string, []column, int) {
 			on = []string{"true"}
 			size *= 6
 		}
-		size = max(size, size*rsize/6)
-		from += pick(g, " join ", " left join ") + right + " on " + strings.Join(on, " and ")
+		size = max(size, rsize, size*rsize/6)
+		from += kind + right + " on " + strings.Join(on, " and ")
 		sc = both
 	}
 	where := ""
@@ -427,7 +398,11 @@ func (g *Gen) union(depth int) (string, []column, int) {
 		}
 		parts = append(parts, "select "+strings.Join(items, ", ")+" from "+from)
 	}
-	return strings.Join(parts, " union all "), cols, size
+	q := parts[0]
+	for _, part := range parts[1:] {
+		q += pick(g, " union all ", " union all ", " union ", " except ", " except all ", " intersect ", " intersect all ") + part
+	}
+	return q, cols, size
 }
 
 var hasColumn = regexp.MustCompile(`\br[0-9]+\.`)

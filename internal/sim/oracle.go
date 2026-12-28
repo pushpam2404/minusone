@@ -98,6 +98,8 @@ func (o oracle) eval(n flow.Node) (bag, error) {
 		for _, k := range kids {
 			out.rows = append(out.rows, k.rows...)
 		}
+	case *flow.SetOp:
+		out.rows = setOp(n, kids[0].rows, kids[1].rows)
 	case *flow.Distinct:
 		seen := map[string]bool{}
 		for _, r := range kids[0].rows {
@@ -211,92 +213,24 @@ func partitions(out *bag, in []value.Row, by []flow.Expr, keys []flow.SortKey, a
 	return parts, nil
 }
 
-// window works out every function for every row from scratch.
-func window(out *bag, n *flow.Window, in []value.Row) error {
-	var args []flow.Expr
-	for _, f := range n.Fns {
-		args = append(args, f.Args...)
-	}
-	parts, err := partitions(out, in, n.By, n.Keys, args)
-	if err != nil {
-		return err
-	}
-	for _, all := range parts {
-		for i, e := range all {
-			row := slices.Clone(e.row)
-			for _, f := range n.Fns {
-				v, err := windowValue(n, f, all, i)
-				if err != nil {
-					return err
-				}
-				row = append(row, v)
-			}
-			out.rows = append(out.rows, row)
+func setOp(n *flow.SetOp, left, right []value.Row) []value.Row {
+	there := counts(right)
+	seen := map[string]bool{}
+	var out []value.Row
+	for _, r := range left {
+		k := value.Key(r)
+		in := there[k] > 0
+		if n.All {
+			there[k]-- // each right row stands for one left row
+		} else if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if in != n.Except {
+			out = append(out, r)
 		}
 	}
-	return nil
-}
-
-func windowValue(n *flow.Window, f flow.WindowFn, all []entry, i int) (value.Value, error) {
-	arg := func(at, k int) (value.Value, error) { return f.Args[k].Eval(all[at].row) }
-	smaller, distinct, lastPeer := 0, 0, i
-	for j := range all {
-		switch c := before(n.Keys, all[j], all[i]); {
-		case c < 0:
-			smaller++
-			if j == 0 || before(n.Keys, all[j-1], all[j]) != 0 {
-				distinct++
-			}
-		case c == 0:
-			lastPeer = j
-		}
-	}
-	var frame []int
-	for j := range all {
-		if f.Frame == nil && j <= lastPeer || f.Frame != nil && j-i >= f.Frame.From && j-i <= f.Frame.To {
-			frame = append(frame, j)
-		}
-	}
-	switch f.Fn {
-	case "row_number":
-		return value.OfInt(int64(i + 1)), nil
-	case "rank":
-		return value.OfInt(int64(smaller + 1)), nil
-	case "dense_rank":
-		return value.OfInt(int64(distinct + 1)), nil
-	case "lag", "lead":
-		by, err := arg(i, 1)
-		if err != nil || by.IsNull() {
-			return value.Value{}, err
-		}
-		at := i + int(by.I)*(1-2*b2i(f.Fn == "lag"))
-		if at < 0 || at >= len(all) {
-			return arg(i, 2)
-		}
-		return arg(at, 0)
-	case "first_value", "last_value":
-		if len(frame) == 0 {
-			return value.Value{}, nil
-		}
-		if f.Fn == "first_value" {
-			return arg(frame[0], 0)
-		}
-		return arg(frame[len(frame)-1], 0)
-	}
-	var vals []value.Value
-	for _, j := range frame {
-		v := value.OfBool(true)
-		if f.Agg.Arg.Eval != nil {
-			var err error
-			if v, err = arg(j, 0); err != nil {
-				return v, err
-			}
-		}
-		if !v.IsNull() {
-			vals = append(vals, v)
-		}
-	}
-	return fold(f.Agg, vals), nil
+	return out
 }
 
 func join(out *bag, n *flow.Join, left, right []value.Row) error {
@@ -311,6 +245,10 @@ func join(out *bag, n *flow.Join, left, right []value.Row) error {
 			continue
 		}
 		rkeys, rrows = append(rkeys, k), append(rrows, r)
+	}
+	lonely := make([]bool, len(rrows))
+	for i := range lonely {
+		lonely[i] = n.Right
 	}
 	for _, l := range left {
 		lk, err := evalRow(n.LKeys, l)
@@ -347,11 +285,16 @@ func join(out *bag, n *flow.Join, left, right []value.Row) error {
 					continue
 				}
 			}
-			matched = true
+			matched, lonely[i] = true, false
 			out.rows = append(out.rows, row)
 		}
 		if n.Left && !matched {
 			out.rows = append(out.rows, slices.Concat(l, make(value.Row, n.RWidth)))
+		}
+	}
+	for i, r := range rrows {
+		if lonely[i] {
+			out.rows = append(out.rows, slices.Concat(make(value.Row, n.LWidth), r))
 		}
 	}
 	return nil

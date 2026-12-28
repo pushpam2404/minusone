@@ -66,14 +66,20 @@ func (p *planner) selectOne(plan *Plan, s *sql.Select, orderBy []sql.OrderItem, 
 		if err != nil {
 			return err
 		}
-		if err := f.add(in, item.Using); err != nil {
+		if in.right && outer != nil {
+			return sql.Errorf(sql.CodeUnsupported, "a RIGHT or FULL JOIN is not supported in a subquery that uses columns of an outer query")
+		}
+		if err := f.add(in, item); err != nil {
 			return err
 		}
 	}
 	where := conjuncts(s.Where)
-	for _, in := range f.inputs {
-		if !in.left { // an inner join's ON can wait for WHERE
+	for i, in := range f.inputs {
+		if !in.outer() { // an inner join's ON can wait for WHERE
 			late := slices.DeleteFunc(slices.Clone(in.on), func(x sql.Expr) bool { return !find(x, isSubquery) })
+			if len(late) > 0 && slices.ContainsFunc(f.inputs[i:], func(in *input) bool { return in.right }) {
+				return sql.Errorf(sql.CodeUnsupported, "a subquery in ON is not supported before a RIGHT or FULL JOIN")
+			}
 			in.on = slices.DeleteFunc(in.on, func(x sql.Expr) bool { return find(x, isSubquery) })
 			where = append(late, where...)
 		}
@@ -143,6 +149,11 @@ func (p *planner) selectOne(plan *Plan, s *sql.Select, orderBy []sql.OrderItem, 
 		}
 		plan.Order = append(plan.Order, *k)
 	}
+	if s.DistinctOn != nil {
+		if err := st.distinctOn(s.DistinctOn, items, orderBy, plan.Columns); err != nil {
+			return err
+		}
+	}
 	for _, c := range st.partition {
 		plan.Columns = append(plan.Columns, Column{Name: c.Text, Type: c.Type})
 	}
@@ -152,6 +163,48 @@ func (p *planner) selectOne(plan *Plan, s *sql.Select, orderBy []sql.OrderItem, 
 		plan.Root = &Distinct{plan.Root, p.op()}
 	}
 	return nil
+}
+
+// distinctOn keeps the first row of each group: the one row_number() calls 1.
+func (st *stage) distinctOn(on []sql.Expr, items []sql.SelectItem, orderBy []sql.OrderItem, cols []Column) error {
+	// ORDER BY and DISTINCT ON may name an output column or its position.
+	input := func(x sql.Expr) (sql.Expr, error) {
+		k, err := orderByOutput(sql.OrderItem{Expr: x}, cols)
+		if err != nil || k == nil {
+			return x, err
+		}
+		return items[k.Expr.refs[0]].Expr, nil
+	}
+	w := &sql.Window{}
+	keys := map[string]bool{}
+	for _, x := range on {
+		x, err := input(x)
+		if err != nil {
+			return err
+		}
+		e, err := st.bind(x)
+		if err != nil {
+			return err
+		}
+		keys[e.Text] = true
+		w.Partition = append(w.Partition, x)
+	}
+	for i, o := range orderBy {
+		x, err := input(o.Expr)
+		if err != nil {
+			return err
+		}
+		e, err := st.bind(x)
+		if err != nil {
+			return err
+		}
+		if i < len(keys) && !keys[e.Text] {
+			return sql.Errorf("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+		}
+		w.OrderBy = append(w.OrderBy, sql.OrderItem{Expr: x, Desc: o.Desc, NullsFirst: o.NullsFirst})
+	}
+	first := &sql.Binary{Op: "=", L: &sql.Call{Name: "row_number", Over: w}, R: &sql.Literal{Value: value.OfInt(1), Type: value.Int8}}
+	return st.filter([]sql.Expr{first})
 }
 
 func expand(items []sql.SelectItem, f *from) ([]sql.SelectItem, error) {
