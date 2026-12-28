@@ -3,7 +3,10 @@
 package engine
 
 import (
+	"errors"
+	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -125,14 +128,21 @@ func (e *Engine) WriteBatch(fns []func(*Writer) error) []error {
 	return errs
 }
 
+var errNotCommitted = errors.New("the transaction was not committed")
+
+// run commits a batch. Until the commit succeeds every request counts as failed,
+// so that a panic half way cannot leave one looking like a success.
 func (e *Engine) run(batch []*request) {
+	for _, r := range batch {
+		r.done, r.err = true, errNotCommitted
+	}
 	w := e.writer(e.state.Load().cat)
 	var ok []*request
 	for _, r := range batch {
-		r.done = true
 		undo := w.mark()
-		if r.err = r.fn(w); r.err != nil {
+		if err := protect(r.fn, w); err != nil {
 			undo()
+			r.err = err
 			continue
 		}
 		ok = append(ok, r)
@@ -140,11 +150,20 @@ func (e *Engine) run(batch []*request) {
 	if len(ok) == 0 {
 		return
 	}
-	if err := e.commit(w); err != nil {
-		for _, r := range ok {
-			r.err = err
-		}
+	err := e.commit(w)
+	for _, r := range ok {
+		r.err = err
 	}
+}
+
+// protect turns a panic into an error for the request that caused it.
+func protect(fn func(*Writer) error, w *Writer) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("internal error: %v\n%s", p, debug.Stack())
+		}
+	}()
+	return fn(w)
 }
 
 // commit is called with writeMu held.

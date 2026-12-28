@@ -77,8 +77,8 @@ func summary(r sim.Report) {
 %8d upstream transactions delivered again after a reconnect
 %8d write conflicts refused
 %8d flushes and %d merges
-%8d bit flips, %d caught by a checksum, the rest harmless
+%8d bit flips: %d caught by a checksum, %d in the last log record (looks like a torn write, drops that commit), %d with no effect
 %8d tables and views compared with a full recompute
 `, r.Commits, r.Statements, r.PowerCuts, r.Kills, r.FsyncErrors, r.TornInFlight, r.Redelivered, r.Conflicts,
-		r.Flushes, r.Compactions, r.BitFlips, r.BitFlipsHit, r.ViewChecks)
+		r.Flushes, r.Compactions, r.BitFlips, r.BitFlipsHit, r.BitFlipsLost, r.BitFlips-r.BitFlipsHit-r.BitFlipsLost, r.ViewChecks)
 }

@@ -37,6 +37,7 @@ type Report struct {
 	ViewChecks, RowsRead  int
 	Flushes, Compactions  int
 	BitFlips, BitFlipsHit int // flips, and those that a checksum caught
+	BitFlipsLost          int // flips that dropped the last commit, like a torn write
 	Ops                   int
 }
 
@@ -56,6 +57,7 @@ func (r *Report) Add(o Report) {
 	r.Compactions += o.Compactions
 	r.BitFlips += o.BitFlips
 	r.BitFlipsHit += o.BitFlipsHit
+	r.BitFlipsLost += o.BitFlipsLost
 	r.Ops += o.Ops
 }
 
@@ -104,6 +106,9 @@ func Run(cfg Config) (rep Report, err error) {
 	}
 	rng := rand.New(rand.NewPCG(cfg.Seed, 0x6d696e7573))
 	r := &run{cfg: cfg, rng: rng, gen: NewGen(rng), disk: vfs.NewFaulty(rand.New(rand.NewPCG(cfg.Seed, 0x6469736b)))}
+	if cfg.Log != nil {
+		r.disk.Trace = func(op string) { cfg.Log("io", op) }
+	}
 	r.gen.Risky = rng.IntN(3) == 0
 	r.acked = model{tables: map[string]map[int]value.Row{}, views: map[string]string{}}
 	defer func() {
@@ -476,12 +481,15 @@ func (r *run) ingest() error {
 	for range r.rng.IntN(3) {
 		r.stream = append(r.stream, r.upstreamTx())
 	}
-	from := next.position
+	from, to := next.position, uint64(len(r.stream))
 	if r.chance(3) {
-		from -= min(from, uint64(1+r.rng.IntN(5)))
-		r.rep.Redelivered += int(next.position - from)
+		// A resend can stop short of what is already applied, so replaying it
+		// blindly would take the table back in time.
+		from -= min(from, uint64(1+r.rng.IntN(8)))
+		to = from + uint64(r.rng.IntN(int(to-from)+1))
+		r.rep.Redelivered += int(min(to, next.position) - from)
 	}
-	send := r.stream[from:]
+	send := r.stream[from:to]
 	for _, tx := range send {
 		if tx.Position <= next.position {
 			continue
@@ -502,7 +510,7 @@ func (r *run) ingest() error {
 	if len(send) == 0 {
 		return nil
 	}
-	r.log("ingest", "upstream transactions %d to %d, applied so far %d", from+1, len(r.stream), r.acked.position)
+	r.log("ingest", "upstream transactions %d to %d, applied so far %d", from+1, to, r.acked.position)
 	return r.commit(next, func() error { return r.e.Ingest(upstream, send) })
 }
 
@@ -782,6 +790,7 @@ func (r *run) rot() error {
 					return fmt.Errorf("a flipped bit in %s changed data silently", where)
 				}
 				r.acked = r.before
+				r.rep.BitFlipsLost++
 			}
 			err = r.verify()
 		}

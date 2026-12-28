@@ -157,7 +157,11 @@ func (g *Gen) expr(sc scope, k value.Kind, depth int) string {
 				value.Int: "int", value.Numeric: "numeric(20,2)", value.Text: "text", value.Time: "timestamptz", value.Bool: "boolean",
 			}[k]
 		}
-		return Literal(v, t)
+		if s := Literal(v, t); s[0] != '-' {
+			return s
+		}
+		// -3::text would mean -(3::text).
+		return "(" + Literal(v, t) + ")"
 	}
 	d := depth - 1
 	sub := func(k value.Kind) string { return g.expr(sc, k, d) }
