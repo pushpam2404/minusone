@@ -33,7 +33,7 @@ func TestDrivers(t *testing.T) {
 			check := exec.Command(d.program, flag, d.check)
 			check.Env = env
 			if out, err := check.CombinedOutput(); err != nil {
-				t.Skipf("%s is not installed: %v\n%s", d.name, err, out)
+				t.Fatalf("%s is not installed: %v\n%s", d.name, err, out)
 			}
 			addr := start(t, Options{Password: "secret"})
 			run := exec.Command(d.program, d.script)
