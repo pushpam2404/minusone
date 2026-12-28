@@ -86,7 +86,12 @@ func TestLimits(t *testing.T) {
 	if got := local(t, e, "CREATE MATERIALIZED VIEW half AS SELECT count(*) AS n FROM a"); got != nil {
 		t.Fatal(got)
 	}
-	for _, q := range []string{"SELECT count(*) FROM a", "SELECT * FROM half", "SELECT 1 FROM b"} {
+	local(t, e, "CREATE TABLE mine (id int PRIMARY KEY); INSERT INTO mine VALUES (1)")
+	for _, q := range []string{
+		"SELECT count(*) FROM a", "SELECT * FROM half", "SELECT 1 FROM b",
+		"INSERT INTO mine SELECT id + 1 FROM a", "DELETE FROM mine WHERE id IN (SELECT id FROM a)",
+		"UPDATE mine SET id = (SELECT max(id) FROM a)",
+	} {
 		if got := local(t, e, q); !strings.Contains(got[0], "still being copied") {
 			t.Fatal(q, got)
 		}

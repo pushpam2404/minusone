@@ -13,6 +13,7 @@ create table c (id int primary key, p int references p on delete cascade, q int,
 create table g (c int references c (id), note text)
 create table two (a int, b int, v numeric(6,2) default 1.5, primary key (b, a), unique (v, a), check (a <> b))
 create table kid (x int, y int, foreign key (x, y) references two (a, b))
+create table d (id int primary key, a int references p on delete set null, b int references p on delete set null)
 create table tree (id int primary key, up int references tree)
 create table bad (id int primary key, x int default 'abc')
 create table bad (id int primary key, x int check (y > 0))
@@ -34,6 +35,9 @@ insert into p (id, n) select 1
 insert into c values (1, 1, 2), (2, 1, null), (3, null, 1), (4, 2, 2)
 insert into c values (5, 99, null)
 insert into g values (1, 'a'), (1, 'a'), (2, 'b'), (null, 'c')
+insert into p values (30, 'thirty')
+insert into d values (1, 30, 30), (2, 30, 3)
+delete from p where id = 30
 delete from p where id = 1
 update p set id = 50 where id = 1
 update p set id = 100 where id = 2
@@ -94,7 +98,7 @@ func TestWrites(t *testing.T) {
 		if v := judge(mine, theirs); v != same && (v != bothError && v != bothRejected || code(mine.err) != code(theirs.err)) {
 			t.Errorf("%s\n  minusone: %v\n  postgres: %v", stmt, mine, theirs)
 		}
-		for _, table := range []string{"p", "c", "g", "two", "kid", "tree"} {
+		for _, table := range []string{"p", "c", "g", "two", "kid", "tree", "d"} {
 			if mine, theirs := p.ask("select * from " + table); judge(mine, theirs) != same && mine.err == nil {
 				t.Fatalf("table %s after %s\n  minusone: %v\n  postgres: %v", table, stmt, mine, theirs)
 			}

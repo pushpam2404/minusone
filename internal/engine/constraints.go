@@ -206,10 +206,10 @@ func (w *Writer) reindex(r *flow.Relation, key string, row value.Row, n int64) e
 		}
 	}
 	if n > 0 && len(r.References) > 0 {
-		w.added = append(w.added, touched{r, key, row})
+		w.added = append(w.added, touched{r, key})
 	}
 	if n < 0 && w.cat.referenced(r) {
-		w.removed = append(w.removed, touched{r, key, row})
+		w.removed = append(w.removed, touched{r, key})
 	}
 	return nil
 }
@@ -218,7 +218,6 @@ func (w *Writer) reindex(r *flow.Relation, key string, row value.Row, n int64) e
 type touched struct {
 	r   *flow.Relation
 	key string
-	row value.Row
 }
 
 func (c *catalog) referenced(r *flow.Relation) bool {
@@ -259,8 +258,13 @@ func (w *Writer) enforce(deletes bool) error {
 			}
 			continue // gone again before the statement ended
 		}
+		// ON DELETE SET NULL may have changed the row again since it was noted.
+		row, _, err := w.stored(t.r, t.key)
+		if err != nil {
+			return err
+		}
 		for _, f := range t.r.References {
-			columns, ok := pick(t.row, f.Columns)
+			columns, ok := pick(row, f.Columns)
 			if !ok {
 				continue
 			}

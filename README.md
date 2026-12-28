@@ -98,7 +98,7 @@ The simulator covers power cuts. For the real program, `TestKill` covers sudden 
 go run ./cmd/minusone compare -seeds 2000    # about 30 seconds
 ```
 
-That is 130,000 comparisons with no wrong result. Counted separately: 197 times only one side reported a division by zero (39 times minusone, 158 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include every kind of join, subqueries, set operations and window functions. Separate tests run a list of hand-written queries, and a script of writes against tables full of constraints, the same way.
+That is 130,000 comparisons with no wrong result. Counted separately: 197 times only one side reported a division by zero (158 times minusone, 39 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include every kind of join, subqueries, set operations and window functions. Separate tests run a list of hand-written queries, and a script of writes against tables full of constraints, the same way.
 
 Building this turned up differences in how SQL is read. I fixed eight: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
@@ -136,7 +136,7 @@ Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The
 ### What it does not do
 
 - **SQL:** no recursive queries, `UPDATE ... FROM`, `ALTER TABLE`, `ON UPDATE CASCADE` or deferred constraints, and no `RIGHT` or `FULL JOIN` inside a correlated subquery. These are errors, never a wrong answer.
-- **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. Constraints get generated names.
+- **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. Constraints get generated names. A foreign key can only point to a primary key, with exactly the same types.
 - **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result.
 - **Writers that overlap:** if someone else commits while your transaction is open, yours fails with 40001 and has to run again. That includes a driver's batch.
 - **Following Postgres:** a table cannot be read until its first copy is done. It needs a primary key, and `float` columns or `numeric` without a scale have to be left out of the publication. One upstream transaction can be 512 MB at most.
