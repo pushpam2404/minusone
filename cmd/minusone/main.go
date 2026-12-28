@@ -17,6 +17,7 @@ Run a command with -h to see its flags.
 
 func main() {
 	commands := map[string]func([]string) error{
+		"bench": bench,
 		"sim":   simulate,
 		"serve": serve,
 	}
