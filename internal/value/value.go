@@ -25,22 +25,24 @@ const (
 
 // Type is a column type. Mod is the width in bytes for Int (4 or 8) and the
 // number of decimals for Numeric. Keeping the scale in the type means values of
-// one column always compare and group by their coefficient alone.
+// one column always compare and group by their coefficient alone. Prec is the most
+// digits a declared numeric(p,s) may hold, or 0 for the result of a calculation.
 type Type struct {
 	Kind Kind
 	Mod  int
+	Prec int `json:",omitempty"`
 }
 
 var (
 	BoolType = Type{Kind: Bool}
-	Int4     = Type{Int, 4}
-	Int8     = Type{Int, 8}
+	Int4     = Type{Kind: Int, Mod: 4}
+	Int8     = Type{Kind: Int, Mod: 8}
 	TextType = Type{Kind: Text}
 	TimeType = Type{Kind: Time}
 )
 
 // Decimal is numeric with a fixed number of decimals.
-func Decimal(scale int) Type { return Type{Numeric, scale} }
+func Decimal(scale int) Type { return Type{Kind: Numeric, Mod: scale} }
 
 func (t Type) String() string {
 	switch t.Kind {
@@ -52,13 +54,18 @@ func (t Type) String() string {
 		}
 		return "bigint"
 	case Numeric:
-		return fmt.Sprintf("numeric(38,%d)", t.Mod)
+		return fmt.Sprintf("numeric(%d,%d)", cmp.Or(t.Prec, 38), t.Mod)
 	case Text:
 		return "text"
 	case Time:
 		return "timestamptz"
 	}
 	return "unknown"
+}
+
+// Overflows says whether v has more digits than a declared numeric(p,s) allows.
+func (t Type) Overflows(v Value) bool {
+	return t.Prec > 0 && v.Kind == Numeric && v.N.CmpAbs(Pow10(t.Prec)) >= 0
 }
 
 // Value is one SQL value. The zero Value is NULL.
@@ -198,7 +205,10 @@ var timeLayouts = []string{
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02 15:04:05.999999999Z07",
 	"2006-01-02 15:04:05.999999999",
+	"2006-01-02 15:04Z07:00",
+	"2006-01-02 15:04Z07",
 	"2006-01-02 15:04",
+	"2006-01-02Z07:00",
 	"2006-01-02",
 }
 
@@ -231,7 +241,11 @@ func Parse(s string, t Type) (Value, error) {
 		}
 		return OfBig(Rescale(n, scale, t.Mod)), nil
 	case Time:
-		s := strings.Replace(strings.TrimSpace(s), "T", " ", 1)
+		s := strings.TrimSpace(s)
+		if at := len(s) - 3; at > 0 && strings.EqualFold(s[at:], "UTC") {
+			s = strings.TrimSpace(s[:at]) + "Z"
+		}
+		s = strings.Replace(s, "T", " ", 1)
 		for _, layout := range timeLayouts {
 			if tm, err := time.Parse(layout, s); err == nil {
 				return OfTime(tm.UnixMicro()), nil

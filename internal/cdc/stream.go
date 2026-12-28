@@ -19,6 +19,9 @@ const (
 	idleAdvance = 1 << 20 // bytes of unrelated WAL before the position is moved up
 	statusEvery = 5 * time.Second
 	silence     = time.Minute
+	// shortcut: a transaction is held in memory until its commit so that it can
+	// be applied atomically, spill it to disk if upstream writes bigger ones.
+	maxTxBytes = 512 << 20
 )
 
 type stream struct {
@@ -29,6 +32,7 @@ type stream struct {
 	rels  map[uint32]*flow.Relation // by the Postgres relation OID
 	batch []engine.SourceTx
 	ops   int // in batch and tx
+	size  int // bytes of pgoutput messages in tx
 	tx    []engine.SourceOp
 	inTx  bool
 	// Rows by primary key, engine and pending changes combined. Built only for
@@ -158,9 +162,12 @@ func (s *stream) copyData(msg []byte) error {
 
 // change handles one pgoutput message.
 func (s *stream) change(d *decoder) error {
+	if s.size += len(d.b); s.inTx && s.size > maxTxBytes {
+		return fmt.Errorf("a postgres transaction is over the %d MB limit for one transaction. Sync again from an empty database, which copies its result instead", maxTxBytes>>20)
+	}
 	switch d.byte() {
 	case 'B':
-		s.inTx, s.tx = true, nil
+		s.inTx, s.tx, s.size = true, nil, 0
 	case 'C':
 		d.byte()
 		d.uint64()
@@ -266,9 +273,9 @@ func (s *stream) row(r *flow.Relation, t []field, before value.Row) (value.Row, 
 	for i, f := range t {
 		switch f.kind {
 		case 't':
-			v, err := value.Parse(f.text, r.Columns[i].Type)
+			v, err := s.parse(r.Name, r.Columns[i].Name, r.Columns[i].Type, f.text)
 			if err != nil {
-				return nil, fmt.Errorf("table %q, column %q: %w", r.Name, r.Columns[i].Name, err)
+				return nil, err
 			}
 			row[i] = v
 		case 'u':
@@ -310,7 +317,7 @@ func (s *stream) write(r *flow.Relation, oldTuple, newTuple []field, d *decoder)
 				if newTuple[k].kind == 'u' {
 					return fmt.Errorf("table %q: the primary key is too large to replicate without REPLICA IDENTITY FULL", r.Name)
 				}
-				if key[k], err = value.Parse(newTuple[k].text, r.Columns[k].Type); err != nil {
+				if key[k], err = s.parse(r.Name, r.Columns[k].Name, r.Columns[k].Type, newTuple[k].text); err != nil {
 					return err
 				}
 			}

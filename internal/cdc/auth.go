@@ -2,11 +2,13 @@ package cdc
 
 import (
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -42,11 +44,15 @@ func (c *conn) authenticate(d dsn) error {
 		if !strings.Contains("\x00"+string(data), "\x00SCRAM-SHA-256\x00") {
 			return errors.New("postgres offers no SCRAM-SHA-256")
 		}
-		if err := c.scram(d.password); err != nil {
+		if err := c.scram(saslprep(d.password)); err != nil {
 			return err
 		}
 	case 5:
-		return errors.New("postgres asks for md5 authentication, which is not supported: use scram-sha-256")
+		inner := md5.Sum([]byte(d.password + d.user))
+		outer := md5.Sum(append(hex.AppendEncode(nil, inner[:]), data...))
+		if err := c.send('p', append(hex.AppendEncode([]byte("md5"), outer[:]), 0)); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("postgres asks for authentication method %d, which is not supported", code)
 	}

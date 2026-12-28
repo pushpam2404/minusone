@@ -3,7 +3,7 @@ package cdc
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -50,7 +50,8 @@ func retryable(err error) bool {
 type dsn struct {
 	network, address, host string
 	user, password, db     string
-	tls                    bool
+	sslmode                string
+	roots                  *x509.CertPool // nil means the system roots
 }
 
 func parseURL(raw string) (dsn, error) {
@@ -88,14 +89,8 @@ func parseURL(raw string) (dsn, error) {
 	if strings.HasPrefix(d.host, "/") {
 		d.network, d.address = "unix", d.host+"/.s.PGSQL."+port
 	}
-	switch mode := q.Get("sslmode"); mode {
-	case "", "disable":
-	case "require":
-		d.tls = d.network == "tcp"
-	default:
-		return dsn{}, fmt.Errorf("sslmode=%s is not supported, use disable or require", mode)
-	}
-	return d, nil
+	err = d.parseTLS(q)
+	return d, err
 }
 
 type conn struct {
@@ -106,6 +101,17 @@ type conn struct {
 
 // connect opens a logical replication connection, which also runs plain SQL.
 func connect(ctx context.Context, d dsn) (*conn, error) {
+	c, err := dial(ctx, d)
+	// 28000 is pg_hba.conf turning the TLS connection away, before any password.
+	pe, _ := errors.AsType[*pgError](err)
+	if d.sslmode == "prefer" && (errors.Is(err, errHandshake) || pe != nil && pe.code == "28000") {
+		d.sslmode = "disable"
+		return dial(ctx, d)
+	}
+	return c, err
+}
+
+func dial(ctx context.Context, d dsn) (*conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	nc, err := (&net.Dialer{}).DialContext(ctx, d.network, d.address)
@@ -115,8 +121,8 @@ func connect(ctx context.Context, d dsn) (*conn, error) {
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
 	raw := nc
-	if d.tls {
-		if nc, err = startTLS(nc, d.host); err != nil {
+	if d.sslmode != "disable" {
+		if nc, err = startTLS(nc, d); err != nil {
 			raw.Close()
 			return nil, err
 		}
@@ -129,25 +135,6 @@ func connect(ctx context.Context, d dsn) (*conn, error) {
 	return c, nil
 }
 
-func startTLS(nc net.Conn, host string) (net.Conn, error) {
-	if _, err := nc.Write([]byte{0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f}); err != nil {
-		return nil, netError{err}
-	}
-	var answer [1]byte
-	if _, err := io.ReadFull(nc, answer[:]); err != nil {
-		return nil, netError{err}
-	}
-	if answer[0] != 'S' {
-		return nil, errors.New("sslmode=require, but the server does not accept TLS")
-	}
-	// As in libpq, require means encrypted, not verified.
-	t := tls.Client(nc, &tls.Config{ServerName: host, InsecureSkipVerify: true})
-	if err := t.Handshake(); err != nil {
-		return nil, netError{err}
-	}
-	return t, nil
-}
-
 func (c *conn) startup(d dsn) error {
 	body := binary.BigEndian.AppendUint32(nil, 3<<16)
 	for _, kv := range [][2]string{
@@ -156,6 +143,8 @@ func (c *conn) startup(d dsn) error {
 		{"client_encoding", "UTF8"}, {"DateStyle", "ISO"}, {"TimeZone", "UTC"},
 		// Fail rather than copy only the rows a policy lets through.
 		{"row_security", "off"},
+		// A large copy waits on this side between batches.
+		{"statement_timeout", "0"}, {"idle_in_transaction_session_timeout", "0"},
 	} {
 		body = append(append(append(append(body, kv[0]...), 0), kv[1]...), 0)
 	}
@@ -230,16 +219,25 @@ func serverError(b []byte) error {
 }
 
 // query runs one statement. A nil field is NULL.
-func (c *conn) query(sql string) ([][]*string, error) {
+func (c *conn) query(sql string) (rows [][]*string, err error) {
+	err = c.each(sql, func(row []*string) error {
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, err
+}
+
+// each runs one statement and hands over its rows as they arrive. After an error
+// from fn the rest are read and dropped, so that the connection stays usable.
+func (c *conn) each(sql string, fn func([]*string) error) error {
 	if err := c.send('Q', append([]byte(sql), 0)); err != nil {
-		return nil, err
+		return err
 	}
-	var rows [][]*string
 	var failed error
 	for {
 		typ, msg, err := c.read()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		switch typ {
 		case 'D':
@@ -252,13 +250,15 @@ func (c *conn) query(sql string) ([][]*string, error) {
 				}
 			}
 			if d.bad {
-				return nil, errMalformed
+				return errMalformed
 			}
-			rows = append(rows, row)
+			if failed == nil {
+				failed = fn(row)
+			}
 		case 'E':
 			failed = serverError(msg)
 		case 'Z':
-			return rows, failed
+			return failed
 		}
 	}
 }

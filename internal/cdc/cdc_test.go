@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,10 +25,11 @@ import (
 	"github.com/pushpam2404/minusone/internal/vfs"
 )
 
-const port = "55432"
+const port = "55450"
 
 type server struct {
 	t       *testing.T
+	data    string
 	admin   *conn
 	restart func()
 }
@@ -61,7 +63,8 @@ func startPostgres(t *testing.T) *server {
 	}
 	run("initdb", "-D", data, "--locale=C", "-E", "UTF8", "-U", "postgres", "--auth=trust")
 	writeCert(t, data)
-	hba := "local all all trust\nhostssl all app 127.0.0.1/32 scram-sha-256\nhost all plain 127.0.0.1/32 password\n"
+	hba := "local all all trust\nhostssl all app 127.0.0.1/32 scram-sha-256\nhost all plain 127.0.0.1/32 password\n" +
+		"host all old 127.0.0.1/32 md5\nhost all uni 127.0.0.1/32 scram-sha-256\nhostnossl all nossl 127.0.0.1/32 password\n"
 	if err := os.WriteFile(filepath.Join(data, "pg_hba.conf"), []byte(hba), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +72,7 @@ func startPostgres(t *testing.T) *server {
 	t.Cleanup(func() { exec.Command(filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "immediate", "-w", "stop").Run() })
 	run("pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-o", opts, "-w", "-t", "20", "start")
 
-	s := &server{t: t}
+	s := &server{t: t, data: data}
 	s.restart = func() {
 		run("pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-m", "fast", "-w", "-t", "15", "restart")
 	}
@@ -85,7 +88,10 @@ func writeCert(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
 	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)

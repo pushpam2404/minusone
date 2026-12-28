@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/pushpam2404/minusone/internal/engine"
-	"github.com/pushpam2404/minusone/internal/sql"
-	"github.com/pushpam2404/minusone/internal/value"
 )
 
 // Config names what to follow.
@@ -27,6 +25,9 @@ type follower struct {
 	d      dsn
 	origin string // also the name the position is stored under
 	log    func(string, ...any)
+
+	required map[column]bool // NOT NULL upstream, as of the last describe
+	warned   map[column]bool // columns already logged as holding NULL for NaN or infinity
 }
 
 // Follow copies the published tables on its first run and then applies every
@@ -40,7 +41,7 @@ func Follow(ctx context.Context, e *engine.Engine, c Config, log func(string, ..
 	if !slotName.MatchString(c.Slot) {
 		return fmt.Errorf("slot name %q may only hold a-z, 0-9 and _", c.Slot)
 	}
-	f := &follower{e: e, c: c, d: d, origin: "postgres publication " + c.Publication, log: log}
+	f := &follower{e: e, c: c, d: d, origin: "postgres publication " + c.Publication, log: log, warned: map[column]bool{}}
 	const first, most = 100 * time.Millisecond, 30 * time.Second
 	wait := first
 	for {
@@ -103,7 +104,7 @@ func (f *follower) session(ctx context.Context, streaming func()) error {
 		if confirmed > pos {
 			return fmt.Errorf("replication slot %q is at %s, past the %s stored here, so changes may have been lost: sync again from an empty database", f.c.Slot, formatLSN(confirmed), formatLSN(pos))
 		}
-		tables, err := describe(c, f.c.Publication)
+		tables, err := f.describe(c)
 		if err != nil {
 			return err
 		}
@@ -112,98 +113,6 @@ func (f *follower) session(ctx context.Context, streaming func()) error {
 		}
 	}
 	return f.stream(ctx, c, pos, streaming)
-}
-
-// snapshot creates the slot and copies the tables as of its consistent point.
-func (f *follower) snapshot(c *conn) (pos uint64, err error) {
-	// Fail on a bad table before leaving a slot behind.
-	if _, err := describe(c, f.c.Publication); err != nil {
-		return 0, err
-	}
-	if _, err := c.query("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"); err != nil {
-		return 0, err
-	}
-	created, err := c.query("CREATE_REPLICATION_SLOT " + f.c.Slot + " LOGICAL pgoutput (SNAPSHOT 'use')")
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		if err == nil || retryable(err) {
-			return // the next session drops it and starts over
-		}
-		c.query("ROLLBACK")
-		c.query("DROP_REPLICATION_SLOT " + f.c.Slot)
-	}()
-	if pos, err = parseLSN(text(created[0][1])); err != nil {
-		return 0, err
-	}
-	tables, err := describe(c, f.c.Publication)
-	if err != nil {
-		return 0, err
-	}
-	var ops []engine.SourceOp
-	for _, t := range tables {
-		ops = append(ops, engine.SourceOp{Table: t.stmt.Name, Truncate: true})
-		var cols []string
-		for _, col := range t.stmt.Columns {
-			cols = append(cols, ident(col.Name))
-		}
-		rows, err := c.query("SELECT " + strings.Join(cols, ", ") + " FROM " + t.from)
-		if err != nil {
-			return 0, err
-		}
-		for _, r := range rows {
-			row := make(value.Row, len(r))
-			for i, p := range r {
-				if p == nil {
-					continue
-				}
-				if row[i], err = value.Parse(*p, t.stmt.Columns[i].Type); err != nil {
-					return 0, fmt.Errorf("table %q, column %q: %w", t.stmt.Name, t.stmt.Columns[i].Name, err)
-				}
-			}
-			ops = append(ops, engine.SourceOp{Table: t.stmt.Name, New: row})
-		}
-		f.log("cdc: copied %d rows from %s", len(rows), t.stmt.Name)
-	}
-	if _, err := c.query("COMMIT"); err != nil {
-		return 0, err
-	}
-	return pos, f.load(tables, pos, ops)
-}
-
-// load stores a snapshot. Tables, rows and position are one commit, so a crash
-// leaves either all of it or nothing.
-func (f *follower) load(tables []table, pos uint64, ops []engine.SourceOp) error {
-	have := owned(f.e, f.origin)
-	return f.e.Write(func(w *engine.Writer) error {
-		for _, t := range tables {
-			if r := have[t.stmt.Name]; r != nil {
-				delete(have, t.stmt.Name)
-				if matches(r, t.stmt) {
-					continue
-				}
-				if err := w.Drop(&sql.Drop{Name: r.Name}); err != nil {
-					return err
-				}
-			}
-			if err := w.CreateTable(&t.stmt, f.origin); err != nil {
-				return err
-			}
-		}
-		for name := range have {
-			if err := w.Drop(&sql.Drop{Name: name}); err != nil {
-				return err
-			}
-		}
-		for _, op := range ops {
-			if err := w.Apply(op); err != nil {
-				return err
-			}
-		}
-		w.SetPosition(f.origin, pos)
-		return nil
-	})
 }
 
 func parseLSN(s string) (uint64, error) {
