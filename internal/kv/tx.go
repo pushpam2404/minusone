@@ -85,12 +85,24 @@ type Tx struct {
 	db    *DB
 	owner uint64
 	log   []byte
-	done  bool
+	fork  bool
 }
 
 // Begin starts a transaction on the latest version.
 func (db *DB) Begin() *Tx {
 	return &Tx{Snapshot: *db.Snapshot(), db: db, owner: db.owner.Add(1), log: make([]byte, recordHeader)}
+}
+
+// Fork starts a throwaway transaction on this snapshot. It can never commit,
+// which makes it a scratch pad for queries.
+func (db *DB) Fork(s *Snapshot) *Tx {
+	return &Tx{Snapshot: *s, db: db, owner: db.owner.Add(1), fork: true}
+}
+
+// Fork is a scratch pad that starts from the state of this transaction.
+func (tx *Tx) Fork() *Tx {
+	tx.owner = tx.db.owner.Add(1)
+	return tx.db.Fork(&tx.Snapshot)
 }
 
 // Put stores val, which the caller must not change afterwards.
@@ -100,7 +112,9 @@ func (tx *Tx) Put(key string, val []byte) { tx.write(item{key: key, val: val}) }
 func (tx *Tx) Delete(key string) { tx.write(item{key: key, dead: true}) }
 
 func (tx *Tx) write(it item) {
-	tx.log = appendOp(tx.log, it)
+	if !tx.fork {
+		tx.log = appendOp(tx.log, it)
+	}
 	tx.mem.set(it, tx.owner)
 }
 

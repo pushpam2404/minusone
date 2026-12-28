@@ -320,7 +320,6 @@ func (db *DB) Commit(tx *Tx) error {
 	db.mu.Lock()
 	db.cur.Store(&version{id: tx.base.id + 1, mem: tx.mem, runs: db.cur.Load().runs})
 	db.mu.Unlock()
-	tx.done = true
 	return nil
 }
 
