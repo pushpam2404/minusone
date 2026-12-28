@@ -73,12 +73,20 @@ func TestAlterReleasesReaders(t *testing.T) {
 	if got := run(t, s, "alter table t add column x int"); !strings.Contains(got, `view "v" reads it`) {
 		t.Fatal(got)
 	}
-	run(t, s, "drop materialized view v")
-	sub, err := s.e.Subscribe("t")
-	if err != nil {
-		t.Fatal(err)
+	subscribe := func(name string) *Subscription {
+		sub, err := s.e.Subscribe(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-sub.Updates
+		return sub
 	}
-	<-sub.Updates
+	sub := subscribe("v")
+	run(t, s, "drop materialized view v")
+	if _, open := <-sub.Updates; open || sub.Err == nil {
+		t.Fatal("a subscriber was left waiting for a view that is gone")
+	}
+	sub = subscribe("t")
 	run(t, s, "begin; insert into t values (2); alter table t add column x int default 5; insert into t values (3, 6); commit")
 	if _, open := <-sub.Updates; open || sub.Err == nil {
 		t.Fatal("a subscriber was sent rows of another shape")

@@ -58,10 +58,11 @@ func (c *conn) parse(d *decoder) error {
 	if len(stmts) > 1 {
 		return sql.Errorf("42601", "cannot insert multiple commands into a prepared statement")
 	}
-	// A view keeps its query text, where $1 would come back as NULL on restart.
+	// These keep the text of a query, default or check, where $1 would later be NULL.
 	if count > 0 && len(stmts) == 1 {
-		if _, ok := stmts[0].(*sql.CreateView); ok {
-			return sql.Errorf("42P02", "a materialized view cannot use parameters")
+		switch stmts[0].(type) {
+		case *sql.CreateView, *sql.CreateTable, *sql.AlterTable:
+			return sql.Errorf("42P02", "a statement that defines a table or view cannot use parameters")
 		}
 	}
 	p := &prepared{src: src, oids: c.paramOIDs(src, oids, count)}

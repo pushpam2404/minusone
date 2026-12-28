@@ -172,6 +172,15 @@ func TestProtocol(t *testing.T) {
 	c.query("select count(*) from t", "T", "D 2", "C SELECT 1", "Z I")
 
 	c.query("insert into t values (9, $1)", "E 42P02", "Z I")
+	// These keep their text, where a parameter would have no value later.
+	for _, s := range []string{
+		"create table u (a int default $1)", "create table u (a int check (a > $1))",
+		"alter table t add x int default $1", "create materialized view u as select $1 from t",
+	} {
+		c.send('P', buffer{}.str("").str(s).int16(0))
+		c.send('S', nil)
+		c.expect('Z', "E 42P02", "Z I")
+	}
 
 	// A pipeline is one transaction: its error undoes what came before it.
 	pipeline := func(stmts ...string) {

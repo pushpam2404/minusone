@@ -63,8 +63,8 @@ func (e *Engine) publish(commit uint64, w *Writer) {
 	e.subsMu.Lock()
 	defer e.subsMu.Unlock()
 	for s := range e.subs {
-		if now := w.cat.byID[s.Relation.ID]; now != nil && now != s.Relation {
-			e.end(s, "55000", "subscription ended: the table was altered")
+		if w.cat.byID[s.Relation.ID] != s.Relation {
+			e.end(s, "55000", "subscription ended: the relation was altered or dropped")
 			continue
 		}
 		rows := w.tables[s.Relation.ID]
