@@ -24,6 +24,13 @@ type field struct {
 	typ     value.Type
 	notNull bool
 	def     value.Value
+	defText string   // def as written
+	was     []string // earlier names, which never come back
+}
+
+func (f *field) setDefault(v value.Value) string {
+	f.def, f.defText = v, Literal(v, f.typ)
+	return " default " + f.defText
 }
 
 // limit is CHECK (a > min), or CHECK (a <> b) if there is a b.
@@ -44,7 +51,7 @@ type shape struct {
 
 var familyShapes = map[string]shape{
 	"p": {
-		fields:  []field{{name: "id", typ: value.Int4, notNull: true}, {name: "u", typ: value.Int4}, {name: "n", typ: value.Int4, def: value.OfInt(4)}, {name: "t", typ: value.TextType}},
+		fields:  []field{{name: "id", typ: value.Int4, notNull: true}, {name: "u", typ: value.Int4}, {name: "n", typ: value.Int4, def: value.OfInt(4), defText: "4"}, {name: "t", typ: value.TextType}},
 		uniques: [][]string{{"u"}},
 		limits:  []limit{{a: "n", min: 0}},
 	},
@@ -71,7 +78,7 @@ func (s shape) at(name string) int {
 func (s shape) describe() string {
 	var sb strings.Builder
 	for _, f := range s.fields {
-		fmt.Fprintf(&sb, " %s %s %v", f.name, f.typ, f.notNull)
+		fmt.Fprintf(&sb, " %s %s %v %s", f.name, f.typ, f.notNull, f.defText)
 	}
 	return sb.String()
 }
@@ -79,7 +86,7 @@ func (s shape) describe() string {
 func shapeOf(r *flow.Relation) shape {
 	var s shape
 	for _, c := range r.Columns {
-		s.fields = append(s.fields, field{name: c.Name, typ: c.Type, notNull: c.NotNull})
+		s.fields = append(s.fields, field{name: c.Name, typ: c.Type, notNull: c.NotNull, defText: c.Default})
 	}
 	return s
 }
@@ -212,7 +219,7 @@ func (r *run) relative(m model) (text string, next model, refused string) {
 		text = r.alter(next, name)
 		_, gone, dropped := strings.Cut(text, " drop column ")
 		for _, v := range r.e.Relations() {
-			if dropped && name == "c" && m.views[v.Name] != "" && familyViewUses(v, gone) {
+			if dropped && name == "c" && m.views[v.Name] != "" && familyViewUses(v, m.shapes[name], gone) {
 				return text, m, sql.CodeDependent
 			}
 		}
@@ -316,9 +323,54 @@ func (r *run) updateRelative(m model, name string) (string, bool) {
 	return fmt.Sprintf("update %s set %s = %s where id between %d and %d", name, f.name, text, lo, lo+2), true
 }
 
-// alter adds or drops one column. The first column, id, stays.
+// renamed gives a column another name, in the constraints too.
+func (s shape) renamed(from, to string) shape {
+	name := func(n string) string {
+		if n == from {
+			return to
+		}
+		return n
+	}
+	var out shape
+	for _, f := range s.fields {
+		if f.name == from {
+			f.name, f.was = to, append(slices.Clone(f.was), from)
+		}
+		out.fields = append(out.fields, f)
+	}
+	for _, names := range s.uniques {
+		names = slices.Clone(names)
+		for i, n := range names {
+			names[i] = name(n)
+		}
+		out.uniques = append(out.uniques, names)
+	}
+	for _, l := range s.limits {
+		out.limits = append(out.limits, limit{name(l.a), name(l.b), l.min})
+	}
+	for _, l := range s.links {
+		out.links = append(out.links, link{name(l.column), l.parent, l.onDelete})
+	}
+	return out
+}
+
+// alter adds, drops or changes one column. The first column, id, stays.
 func (r *run) alter(m model, name string) string {
 	s, rows := m.shapes[name], m.tables[name]
+	if n := len(s.fields); n > 1 && r.chance(3) {
+		at := 1 + r.rng.IntN(n-1)
+		f := s.fields[at]
+		if r.chance(2) {
+			to := r.gen.name("x")
+			m.shapes[name] = s.renamed(f.name, to)
+			return "alter table " + name + " rename column " + f.name + " to " + to
+		}
+		text := "alter table " + name + " alter column " + f.name + " set" + f.setDefault(r.fill(m, s, f))
+		s.fields = slices.Clone(s.fields)
+		s.fields[at] = f
+		m.shapes[name] = s
+		return text
+	}
 	if n := len(s.fields); n > 1 && (n > 7 || r.chance(2)) {
 		at := 1 + r.rng.IntN(n-1)
 		gone := s.fields[at].name
@@ -339,8 +391,7 @@ func (r *run) alter(m model, name string) string {
 	}
 	text := "alter table " + name + " add column " + f.name + " " + f.typ.String()
 	if r.chance(2) {
-		f.def = r.fill(m, s, f)
-		text += " default " + Literal(f.def, f.typ)
+		text += f.setDefault(r.fill(m, s, f))
 	}
 	s = shape{slices.Clone(s.fields), slices.Clone(s.uniques), slices.Clone(s.limits), slices.Clone(s.links)}
 	switch n := r.rng.IntN(6); {
@@ -390,13 +441,16 @@ func (r *run) familyView() (name, query string) {
 
 // familyViewUses reads it off the text, not the plan. The columns of c.* are those
 // the view was created with.
-func familyViewUses(v *flow.Relation, column string) bool {
+func familyViewUses(v *flow.Relation, s shape, column string) bool {
 	if !strings.HasPrefix(v.Name, "k") {
 		return false
 	}
 	star := strings.HasPrefix(v.Text, "select c.* ")
-	return strings.Contains(v.Text+" ", "c."+column+" ") ||
-		star && slices.ContainsFunc(v.Columns, func(c flow.Column) bool { return c.Name == column })
+	names := append(slices.Clone(s.fields[s.at(column)].was), column)
+	return slices.ContainsFunc(names, func(name string) bool {
+		return strings.Contains(v.Text+" ", "c."+name+" ") ||
+			star && slices.ContainsFunc(v.Columns, func(c flow.Column) bool { return c.Name == name })
+	})
 }
 
 // refusal checks that a statement failed with the code the model asks for.

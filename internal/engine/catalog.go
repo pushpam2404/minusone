@@ -78,7 +78,7 @@ func loadCatalog(s flow.Reader) (*catalog, error) {
 			return nil, err
 		}
 		if r.IsView() {
-			if err := r.Replan(c.lookup); err != nil {
+			if err := r.Replan(c.all()); err != nil {
 				return nil, err
 			}
 		}

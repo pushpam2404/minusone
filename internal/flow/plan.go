@@ -17,7 +17,32 @@ type Column struct {
 	Default string `json:",omitempty"` // the expression as written
 	// Added is the id that ALTER TABLE took when it added the column. Views with a
 	// lower id were there before and do not know the column.
-	Added uint32 `json:",omitempty"`
+	Added uint32   `json:",omitempty"`
+	Was   []Former `json:",omitempty"`
+}
+
+// Former is a name from before a rename. Views with an id below Until were made
+// when it was still in use, and their text has it.
+type Former struct {
+	Name  string
+	Until uint32
+}
+
+func nameFor(view uint32, name string, was []Former) string {
+	for _, f := range was {
+		if view < f.Until {
+			return f.Name
+		}
+	}
+	return name
+}
+
+// NameFor returns the name under which a view knows the column.
+func (c Column) NameFor(view uint32) string {
+	if c.Added > view {
+		return unseen
+	}
+	return nameFor(view, c.Name, c.Was)
 }
 
 // unseen is the name of a column that a view does not know. No query can write it.
@@ -27,6 +52,7 @@ const unseen = "\x00"
 type Relation struct {
 	ID      uint32
 	Name    string
+	Was     []Former `json:",omitempty"`
 	Columns []Column
 	Key     []int  // primary key columns of a table; nil for a view
 	Text    string // the query of a view
@@ -73,7 +99,8 @@ type Plan struct {
 	used          map[uint32]map[string]*bool
 }
 
-// Uses says whether the query names a column of a relation, or has it in a *.
+// Uses says whether the query names a column of a relation, or has it in a *. The
+// column goes by the name that the view knows.
 func (p *Plan) Uses(rel uint32, column string) bool {
 	used := p.used[rel][column]
 	return used != nil && *used
@@ -96,23 +123,21 @@ func PlanView(q *sql.Query, lookup func(string) *Relation) (*Plan, error) {
 }
 
 // Replan plans the query of an existing view again. It means what it meant when
-// the view was created, whatever columns its tables have got since.
-func (r *Relation) Replan(lookup func(string) *Relation) error {
+// the view was created, whatever columns and names its tables have got since.
+func (r *Relation) Replan(rels []*Relation) error {
 	q, err := sql.ParseQuery(r.Text)
 	if err != nil {
 		return err
 	}
 	r.Plan, err = PlanView(q, func(name string) *Relation {
-		in := lookup(name)
-		if in == nil {
+		at := slices.IndexFunc(rels, func(in *Relation) bool { return in.ID < r.ID && nameFor(r.ID, in.Name, in.Was) == name })
+		if at < 0 {
 			return nil
 		}
-		known := *in
-		known.Columns = slices.Clone(in.Columns)
+		known := *rels[at]
+		known.Columns = slices.Clone(known.Columns)
 		for i, c := range known.Columns {
-			if c.Added > r.ID {
-				known.Columns[i].Name = unseen
-			}
+			known.Columns[i].Name = c.NameFor(r.ID)
 		}
 		return &known
 	})

@@ -104,6 +104,9 @@ func lex(s string) ([]token, error) {
 			i++
 			kind := tString
 			if c == '"' {
+				if sb.Len() == 0 {
+					return nil, syntax(start, "zero-length delimited identifier")
+				}
 				kind = tQuoted
 			}
 			out = append(out, token{kind, sb.String(), start})

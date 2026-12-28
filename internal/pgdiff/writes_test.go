@@ -212,6 +212,74 @@ select * from ratio
 select * from per
 `)
 
+var renames = strings.TrimSpace(`
+create table t (id int primary key, a int default 1, b text, "Odd one" int, check (a > 0), check (t.a < 100 and T.A <> 50 or b = 'a'), check (a between 1 and 90))
+create table kid (id int primary key, t int references t on delete cascade)
+insert into t values (1, 10, 'x', 0), (2, 20, 'y', 0)
+insert into kid values (1, 1), (2, 2)
+create materialized view named as select a, b from t where t.a > 5
+create materialized view star as select * from t
+create materialized view self as select x.a, y.b from t x join t y using (id)
+create materialized view over_view as select sum(a) as a from star
+alter table t rename b to ""
+alter table t rename "" to x
+alter table t rename a to n
+alter table t rename column n to "order"
+alter table t rename "Odd one" to a
+insert into t values (3, 30, 'z', 7)
+insert into t values (4, 0, 'z', 7)
+insert into t values (4, 50, 'z', 7)
+insert into t values (4, 95, 'z', 7)
+insert into t values (4, 50, 'a', 7)
+alter table t rename nope to x
+alter table t rename a to b
+alter table t rename a to a
+alter table t rename to kid
+alter table t rename to t
+alter table nope rename to x
+alter table if exists nope rename a to b
+alter table t rename to moved
+select * from t
+create table t (id int primary key, a int)
+insert into t values (100, 100)
+insert into moved values (5, 500, 'z', 7)
+insert into moved values (5, 60, 'z', 7)
+insert into kid values (5, 5), (6, 100)
+insert into kid values (5, 5)
+create materialized view late as select t.a, moved.a as odd, "order" from t, moved
+alter table moved rename "order" to a2
+alter table moved drop a2
+alter table moved drop b
+alter table moved add extra int default 3
+alter table moved drop extra
+alter table moved alter a2 set default 42
+alter table moved alter column a drop default, alter b set default 'dd'
+insert into moved (id) values (6)
+insert into moved values (7, default, default)
+alter table moved alter a2 set default 'word'
+alter table moved alter nope set default 1
+alter table moved alter a2 drop default, add more int default 5, alter b set default null
+insert into moved (id) values (8) returning *
+update moved set b = default, a2 = 11 where id = 6
+delete from moved where id = 1
+drop table t
+drop materialized view late
+drop table t
+alter table moved rename to t
+insert into t values (9, 1, 'b', 2, 3)
+drop materialized view over_view
+drop materialized view star
+drop materialized view self
+alter table t drop a2
+drop materialized view named
+alter table t drop a2
+insert into t values (10, 'c')
+`)
+
+func TestRenames(t *testing.T) {
+	compareScript(t, renames, "t", "moved", "kid", "named", "star", "self", "over_view", "late")
+}
+
 func TestAltersUnderViews(t *testing.T) {
 	compareScript(t, viewedAlters, "t", "u", "bare", "star", "stars", "top", "nat", "natural_all", "inside", "plain", "uniq", "keyless")
 }

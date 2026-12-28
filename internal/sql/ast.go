@@ -101,10 +101,15 @@ type (
 		Actions  []AlterAction
 	}
 	// AlterAction adds the one column of Add, with its constraints, or drops a column.
+	// With To it renames Column, or the table if there is none. Otherwise it gives
+	// Column a new Default, which is empty for DROP DEFAULT.
 	AlterAction struct {
 		Add      *CreateTable
 		Drop     string
 		IfExists bool // or IF NOT EXISTS
+		Column   string
+		To       string
+		Default  string
 	}
 	// Conflict is ON CONFLICT. Without Set the new row is skipped.
 	Conflict struct {

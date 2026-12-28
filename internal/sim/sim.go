@@ -32,7 +32,7 @@ type Report struct {
 	TornInFlight          int // crashes that hit a commit half way
 	Redelivered           int // upstream transactions sent twice
 	Conflicts             int
-	Refused, Alters       int // statements that break a constraint, columns added or dropped
+	Refused, Alters       int // statements that break a constraint, columns added, dropped, renamed or given a default
 	ViewChecks, RowsRead  int
 	Flushes, Compactions  int
 	BitFlips, BitFlipsHit int // flips, and those that a checksum caught

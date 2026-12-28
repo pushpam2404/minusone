@@ -22,21 +22,93 @@ func (w *Writer) alter(s *sql.AlterTable) (*Result, error) {
 	if err := w.settle(); err != nil {
 		return nil, err
 	}
-	before := r
+	reshaped := false
 	for _, a := range s.Actions {
-		if a.Add != nil {
+		before := r
+		switch {
+		case a.Add != nil:
 			r, err = w.addColumn(r, a)
-		} else {
+			reshaped = reshaped || r != before
+		case a.Drop != "":
 			r, err = w.dropColumn(r, a)
+			reshaped = reshaped || r != before
+		case a.To != "":
+			r, err = w.rename(r, a)
+		default:
+			r, err = w.setDefault(r, a)
 		}
 		if err != nil {
 			return nil, err
 		}
 	}
-	if r == before {
+	if !reshaped {
 		return done, nil
 	}
 	return done, w.propagate(map[uint32]flow.Delta{}, r.ID)
+}
+
+// redefine replaces r by next, which has the same id and rows.
+func (w *Writer) redefine(r, next *flow.Relation) error {
+	w.cat = w.cat.without(r)
+	return w.register(next)
+}
+
+// rename changes the name of a column, or of the table. Checks are written anew.
+// Views keep their text and find the old name in Was.
+func (w *Writer) rename(r *flow.Relation, a sql.AlterAction) (*flow.Relation, error) {
+	id, err := nextID(w.tx)
+	if err != nil {
+		return nil, err
+	}
+	next := *r
+	if a.Column == "" {
+		if w.cat.lookup(a.To) != nil {
+			return nil, sql.Errorf(sql.CodeDuplicate, "relation %q already exists", a.To)
+		}
+		next.Name, next.Was = a.To, append(slices.Clone(r.Was), flow.Former{Name: r.Name, Until: id})
+	} else {
+		at, err := column(r, a.Column)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := column(r, a.To); err == nil {
+			return nil, sql.Errorf("42701", "column %q of relation %q already exists", a.To, r.Name)
+		}
+		next.Columns = slices.Clone(r.Columns)
+		c := &next.Columns[at]
+		c.Name, c.Was = a.To, append(slices.Clone(c.Was), flow.Former{Name: a.Column, Until: id})
+	}
+	next.Checks = nil
+	for _, text := range r.Checks {
+		text, err := sql.Rename(text, next.Name, func(name string) string {
+			if name == a.Column {
+				return a.To
+			}
+			return name
+		})
+		if err != nil {
+			return nil, err
+		}
+		next.Checks = append(next.Checks, text)
+	}
+	if err := w.redefine(r, &next); err != nil {
+		return nil, err
+	}
+	return &next, prepareChecks(&next)
+}
+
+func (w *Writer) setDefault(r *flow.Relation, a sql.AlterAction) (*flow.Relation, error) {
+	at, err := column(r, a.Column)
+	if err != nil {
+		return nil, err
+	}
+	next := *r
+	next.Columns = slices.Clone(r.Columns)
+	next.Columns[at].Default = a.Default
+	if _, err := defaultValue(next.Columns[at]); err != nil {
+		return nil, err
+	}
+	return &next, w.redefine(r, &next)
 }
 
 // rebuild computes a view again and returns what changed. That is mostly nothing,
@@ -50,7 +122,7 @@ func (w *Writer) rebuild(v *flow.Relation) (flow.Delta, error) {
 		return old, err
 	}
 	next := *v
-	if err := next.Replan(w.cat.lookup); err != nil {
+	if err := next.Replan(w.cat.all()); err != nil {
 		return old, err
 	}
 	if err := w.wipe(v); err != nil {
@@ -111,7 +183,7 @@ func (w *Writer) dropColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation
 		return nil, err
 	}
 	for _, v := range w.cat.views {
-		if v.Plan.Uses(r.ID, a.Drop) {
+		if v.Plan.Uses(r.ID, r.Columns[at].NameFor(v.ID)) {
 			return nil, sql.Errorf(sql.CodeDependent, "cannot drop column %q of %q because view %q uses it", a.Drop, r.Name, v.Name)
 		}
 	}

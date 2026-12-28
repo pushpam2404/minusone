@@ -93,7 +93,7 @@ func (r *run) verify() error {
 		}
 		what := rel.Name
 		if rel.IsView() {
-			if !slices.Equal(rel.Columns, rel.Plan.Columns) {
+			if !slices.EqualFunc(rel.Columns, rel.Plan.Columns, func(a, b flow.Column) bool { return a.Name == b.Name && a.Type == b.Type }) {
 				return fmt.Errorf("view %s has columns %v, but its plan makes %v", rel.Name, rel.Columns, rel.Plan.Columns)
 			}
 			what += " as " + rel.Text + "\n" + flow.Explain(rel.Plan.Root) + "\n"

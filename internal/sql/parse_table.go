@@ -104,14 +104,47 @@ func (p *parser) alterTable() Statement {
 	s := &AlterTable{IfExists: p.word("if", "exists")}
 	p.word("only")
 	s.Table = p.relation()
+	if p.word("rename") {
+		s.Actions = []AlterAction{p.rename()}
+		return s
+	}
 	s.Actions = list(p, func() AlterAction { return p.alterAction(s.Table) })
 	return s
 }
 
+func (p *parser) rename() AlterAction {
+	if p.is(tWord, "constraint") {
+		p.unsupported("renaming a constraint")
+	}
+	var a AlterAction
+	if !p.word("to") {
+		p.word("column")
+		a.Column = p.name()
+		p.need("to")
+	}
+	a.To = p.name()
+	return a
+}
+
+func (p *parser) alterColumn() AlterAction {
+	p.word("column")
+	a := AlterAction{Column: p.name()}
+	switch {
+	case p.word("set", "default"):
+		a.Default = p.source(func() { p.expression() })
+	case !p.word("drop", "default"):
+		p.unsupported("ALTER COLUMN other than SET DEFAULT and DROP DEFAULT")
+	}
+	return a
+}
+
 func (p *parser) alterAction(table string) AlterAction {
+	if p.word("alter") {
+		return p.alterColumn()
+	}
 	add := p.word("add")
 	if !add && !p.word("drop") {
-		p.unsupported("ALTER TABLE other than ADD COLUMN and DROP COLUMN")
+		p.unsupported("ALTER TABLE other than ADD, DROP, RENAME and ALTER COLUMN")
 	}
 	for _, w := range []string{"constraint", "primary", "unique", "check", "foreign"} {
 		if p.is(tWord, w) {

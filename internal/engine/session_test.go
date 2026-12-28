@@ -102,6 +102,18 @@ func TestAlterRebuildsViews(t *testing.T) {
 	}
 	s = e.Session()
 	run(t, s, "insert into t values (-1, 0, 9)")
+	run(t, s, "alter table t rename p to id2; alter table t rename id to p; alter table t rename to old; create table t (id int, p int)")
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if e, err = Open(disk, kv.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	s = e.Session()
+	run(t, s, "alter table old add y int; delete from old where p = 0")
+	if got := run(t, s, "alter table old drop id2"); !strings.Contains(got, `view "v" uses it`) {
+		t.Fatal(got)
+	}
 	if got := run(t, s, "select id from first"); got != "-1" {
 		t.Fatal(got)
 	}
