@@ -1,0 +1,227 @@
+package pgwire
+
+import (
+	"bufio"
+	"errors"
+	"log"
+	"net"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/pushpam2404/minusone/internal/engine"
+	"github.com/pushpam2404/minusone/internal/kv"
+	"github.com/pushpam2404/minusone/internal/sql"
+)
+
+// errGone ends a connection that the client has already abandoned.
+var errGone = errors.New("client is gone")
+
+type conn struct {
+	srv  *server
+	nc   net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+	sess *engine.Session
+
+	in      chan message // filled by read, closed when the client stops
+	readErr error        // set before in is closed
+	quit    chan struct{}
+	pending []message // taken off in while a subscription was streaming
+	gone    bool
+
+	pid, secret uint32
+	cancel      chan struct{}
+
+	stmts    map[string]*prepared
+	portals  map[string]*portal
+	skipping bool // after an extended protocol error, until Sync
+}
+
+// read runs on its own goroutine so that a streaming subscription notices a
+// client that hangs up.
+func (c *conn) read() {
+	defer close(c.in)
+	for {
+		m, err := readMessage(c.r)
+		if err != nil {
+			c.readErr = err
+			return
+		}
+		select {
+		case c.in <- m:
+		case <-c.quit:
+			return
+		}
+	}
+}
+
+func (c *conn) next() (message, bool) {
+	if len(c.pending) > 0 {
+		m := c.pending[0]
+		c.pending = c.pending[1:]
+		return m, true
+	}
+	m, ok := <-c.in
+	return m, ok
+}
+
+func (c *conn) serve() {
+	for !c.gone {
+		m, ok := c.next()
+		if !ok {
+			var bad *sql.Error
+			if errors.As(c.readErr, &bad) {
+				c.sendError("FATAL", bad)
+				c.w.Flush()
+			}
+			return
+		}
+		if c.skipping && m.kind != 'S' && m.kind != 'X' {
+			continue
+		}
+		d := &decoder{b: m.body}
+		switch m.kind {
+		case 'X':
+			return
+		case 'Q':
+			c.simple(d)
+		case 'P':
+			c.extended(c.parse(d))
+		case 'B':
+			c.extended(c.bind(d))
+		case 'D':
+			c.extended(c.describe(d))
+		case 'E':
+			c.extended(c.execute(d))
+		case 'C':
+			c.extended(c.closeNamed(d))
+		case 'H':
+			c.w.Flush()
+		case 'S':
+			c.skipping = false
+			if c.sess.Status() == 'I' {
+				clear(c.portals)
+			}
+			c.ready()
+		case 'd', 'c', 'f': // stray COPY data is ignored, as Postgres does
+		default:
+			c.sendError("FATAL", sql.Errorf("08P01", "unsupported message type %q", m.kind))
+			c.w.Flush()
+			return
+		}
+	}
+}
+
+func (c *conn) extended(err error) {
+	if err != nil {
+		c.skipping = true
+		c.fail(err)
+	}
+}
+
+func (c *conn) simple(d *decoder) {
+	src := d.str()
+	clear(c.portals)
+	delete(c.stmts, "")
+	if err := c.script(d, src); err != nil {
+		c.fail(err)
+	}
+	c.ready()
+}
+
+func (c *conn) script(d *decoder, src string) error {
+	if err := d.done(); err != nil {
+		return err
+	}
+	if !utf8.ValidString(src) {
+		return sql.Errorf("22021", "invalid byte sequence for encoding UTF8")
+	}
+	stmts, params, err := sql.ParseParams(src, nil)
+	if err != nil {
+		return err
+	}
+	// ParseParams reads a missing parameter as NULL, which must never be run.
+	if params > 0 {
+		return sql.Errorf("42P02", "there is no parameter $1")
+	}
+	if len(stmts) == 0 {
+		c.send('I', nil)
+	}
+	for _, st := range stmts {
+		if sub, ok := st.(*sql.Subscribe); ok {
+			return c.subscribe(sub.Name)
+		}
+		res, err := c.sess.Exec(st)
+		if err != nil {
+			return err
+		}
+		if res.Columns != nil {
+			c.send('T', rowDescription(res.Columns, nil))
+			for _, row := range res.Rows {
+				c.send('D', dataRow(res.Columns, row, nil))
+			}
+		}
+		c.send('C', buffer{}.str(res.Tag))
+	}
+	return nil
+}
+
+// ready ends a request: the client may send the next one.
+func (c *conn) ready() {
+	c.send('Z', buffer{c.status()})
+	c.w.Flush()
+}
+
+func (c *conn) status() byte {
+	if c.sess == nil {
+		return 'I'
+	}
+	return c.sess.Status()
+}
+
+// fail reports err and, inside a transaction block, aborts the transaction.
+func (c *conn) fail(err error) {
+	if errors.Is(err, errGone) {
+		c.gone = true
+		return
+	}
+	if c.sess.Status() == 'T' {
+		// A session only marks itself failed for errors from Exec, and many
+		// errors start here. SUBSCRIBE through Exec always fails.
+		c.sess.Exec(&sql.Subscribe{})
+	}
+	c.sendError("ERROR", err)
+	c.w.Flush()
+	var expected *sql.Error
+	if !errors.As(err, &expected) {
+		c.srv.probe()
+	}
+}
+
+func (c *conn) sendError(severity string, err error) {
+	code, position := "XX000", 0
+	var se *sql.Error
+	switch {
+	case errors.As(err, &se):
+		code, position = se.Code, se.Pos
+	case errors.Is(err, kv.ErrCorrupt):
+		code = "XX001"
+	}
+	message := err.Error()
+	if se == nil {
+		// An engine panic carries its stack, which is for the log and not the client.
+		log.Printf("pgwire: %s: %s", c.nc.RemoteAddr(), message)
+		message, _, _ = strings.Cut(message, "\n")
+	}
+	field := func(m buffer, tag byte, v string) buffer {
+		return append(m, tag).str(strings.ReplaceAll(v, "\x00", ""))
+	}
+	m := field(buffer{}, 'S', severity)
+	m = field(m, 'V', severity)
+	m = field(m, 'C', code)
+	m = field(m, 'M', message)
+	if position > 0 {
+		m = field(m, 'P', itoa(position))
+	}
+	c.send('E', append(m, 0))
+}

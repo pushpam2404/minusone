@@ -10,13 +10,15 @@ const usage = `minusone keeps SQL views up to date while the data changes.
 
 usage:
   minusone sim     crash a simulated database over and over and check every view
+  minusone serve   serve the database to psql and Postgres drivers
 
 Run a command with -h to see its flags.
 `
 
 func main() {
 	commands := map[string]func([]string) error{
-		"sim": simulate,
+		"sim":   simulate,
+		"serve": serve,
 	}
 	if len(os.Args) < 2 || commands[os.Args[1]] == nil {
 		fmt.Fprint(os.Stderr, usage)
