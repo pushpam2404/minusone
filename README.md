@@ -45,7 +45,7 @@ MINUSONE_FOLLOW=postgres://user:password@host/db go run ./cmd/minusone serve -da
 
 It needs a data directory of its own, because the tables come from Postgres. The first start copies them, later ones continue where the last one stopped. Create your views in minusone as usual.
 
-`serve` only listens on your own machine until you set a password in `MINUSONE_PASSWORD`. `-tls-cert` and `-tls-key` turn on TLS.
+`serve` listens on your own machine only. To open it to others, set a password in `MINUSONE_PASSWORD` and pass an address with `-listen`; without the password it refuses. With `-tls-cert` and `-tls-key` clients can use TLS, but are not forced to.
 
 There is also [a page that runs the whole engine in your browser](https://pushpam2404.github.io/minusone/), with a button that cuts the power. To run it yourself:
 
@@ -77,7 +77,7 @@ One number, the seed, decides everything in a run, so a failure can be replayed 
 
 ```sh
 go run ./cmd/minusone sim -runs 1500       # 13 to 30 seconds on an M4 laptop
-go run ./cmd/minusone sim -seed 15         # one run, with every statement and disk operation printed
+go run ./cmd/minusone sim -seed 8          # one run, with every statement and disk operation printed
 ```
 
 1,500 seeds are about 137,000 commits, 10,000 power cuts and 151,000 comparisons.
@@ -86,7 +86,7 @@ To check that the simulator would notice a broken database, I broke it on purpos
 
 ### What it found
 
-- **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 15 fails.
+- **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 8 fails.
 
 The simulator covers power cuts. For the real program, `TestKill` covers sudden death of the process: it starts minusone against a real Postgres, kills it with `kill -9` 25 times while Postgres keeps taking writes, and checks that the view ends up equal to the same query run in Postgres.
 
@@ -98,7 +98,7 @@ The simulator covers power cuts. For the real program, `TestKill` covers sudden 
 go run ./cmd/minusone compare -seeds 2000    # about 30 seconds
 ```
 
-That is 130,000 comparisons with no wrong result. In 232 of them, from 66 different queries, only one side reports a division by zero (208 times minusone, 24 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include subqueries and window functions, and a separate test runs about 100 hand-written ones the same way.
+That is 130,000 comparisons with no wrong result. Counted separately: 232 times only one side reported a division by zero (208 times minusone, 24 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include subqueries and window functions, and a separate test runs about 100 hand-written ones the same way.
 
 Building this turned up differences in how SQL is read. I fixed eight: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
@@ -129,7 +129,7 @@ Queries: inner and left joins, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `WITH`
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`.
 
-Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The first and last have a test in this repo.
+Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. psycopg and `pg` have a test in this repo, asyncpg I tried by hand.
 
 ### What it does not do
 
