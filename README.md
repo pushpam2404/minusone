@@ -4,7 +4,7 @@ A database where the views are never stale. You write a SQL view once, and from 
 
 The name is the idea. Inside the engine a change is a row with a weight: an insert is `+1`, a delete is the same row with `-1`, an update is one of each. Joins, groups and top-k lists take weighted rows in and pass weighted rows on, so the work depends on the size of the change and not on the size of the table.
 
-It is about 6,000 lines of Go with no dependencies: the SQL parser, the planner, the storage engine and the crash simulator are all in this repo.
+It can follow a real Postgres database and keep views over it, and you query it with `psql`. It is about 13,000 lines of Go with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
 
 ```sql
 create table city   (id int primary key, name text not null);
@@ -18,6 +18,47 @@ create materialized view sales as
 update orders set status = 'paid' where id = 3;   -- sales is already right when this returns
 ```
 
+## Try it
+
+You need Go 1.27.
+
+```sh
+go run ./cmd/minusone serve          # in one terminal
+psql -h localhost -p 5433            # in another
+```
+
+Paste the SQL above, then run `subscribe to sales;` and change an order from a second `psql`. The change shows up as rows with `+1` and `-1`.
+
+To follow a Postgres database, it needs `wal_level = logical` and a publication:
+
+```sql
+create publication minusone for table city, orders;
+```
+
+```sh
+MINUSONE_FOLLOW=postgres://user:password@host/db go run ./cmd/minusone serve
+```
+
+The first start copies the tables, later ones continue where the last one stopped. Create your views in minusone as usual.
+
+There is also a page that runs the whole engine in your browser, with a button that cuts the power:
+
+```sh
+sh web/build.sh && python3 -m http.server -d web 8765
+```
+
+## How much does it save?
+
+One row changes in a table of orders, and a grouped view over it has to be right again. Measured on an M4 laptop with `go run ./cmd/minusone bench`:
+
+| Rows in the table | Run the query again | Update the view, saved to disk | The same without waiting for the disk |
+|---:|---:|---:|---:|
+| 10,000 | 9.35 ms | 4.98 ms | 21 µs |
+| 100,000 | 109 ms | 4.98 ms | 19 µs |
+| 1,000,000 | 1,417 ms | 4.99 ms | 21 µs |
+
+The query gets slower as the table grows and the update does not. Nearly all of the 5 ms is the disk confirming the write. Writers that arrive together share that wait: one writer gets 200 commits per second, 64 writers get 3,109.
+
 ## Does it survive a crash?
 
 That is the part I spent the most effort on. `minusone sim` runs the whole database on a simulated disk that behaves as badly as a real one may: power cuts in the middle of any write, half-written sectors, renames that never happened, fsyncs that fail, flipped bits. After every restart it checks that
@@ -29,17 +70,31 @@ That is the part I spent the most effort on. `minusone sim` runs the whole datab
 One number, the seed, decides everything in a run, so a failure can be replayed exactly:
 
 ```sh
-go run ./cmd/minusone sim -runs 1500       # about 30 seconds on an M4 laptop
+go run ./cmd/minusone sim -runs 1500       # 13 to 30 seconds on an M4 laptop
 go run ./cmd/minusone sim -seed 15         # one run, with every statement and disk operation printed
 ```
 
 1,500 seeds are about 137,000 commits, 10,000 power cuts and 149,000 comparisons.
 
-To check that the simulator would notice a broken database, I broke it on purpose in nine ways, such as skipping an fsync, swapping the order inside a join, or saving the upstream position separately from the data. It caught all nine, eight of them within 10 seeds.
+To check that the simulator would notice a broken database, I broke it on purpose in nine ways, such as skipping an fsync, swapping the order inside a join, or saving the upstream position separately from the data. It caught all nine within the first 10 seeds.
 
 ### What it found
 
 - **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 15 fails.
+
+The real program gets the same treatment. `TestKill` starts it against a real Postgres, kills it with `kill -9` 25 times while Postgres keeps taking writes, and checks that the view ends up equal to the same query run in Postgres.
+
+## Are the answers right?
+
+`minusone compare` writes random tables, queries and views, runs them here and in a throwaway Postgres 17, and compares the results:
+
+```sh
+go run ./cmd/minusone compare -seeds 2000    # about 20 seconds
+```
+
+That is 130,000 queries with no wrong result. In 83 of them only minusone reports a division by zero, because it computes a column that Postgres notices nobody reads.
+
+Building this turned up eight differences, all fixed: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
 ### What it cannot promise
 
@@ -68,10 +123,12 @@ table changes (+1 / -1) ─────────────────┘
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`.
 
-Known limits: every table needs a primary key, there are no window functions or subqueries inside expressions, text sorts by bytes, `avg` always has 16 decimals, time is always UTC, and creating a view reads its tables into memory once.
+Known limits: `serve` has no password, so keep it on localhost. `\d` in `psql` does not work, and I have not tested language drivers. Every table needs a primary key, there are no window functions or subqueries inside expressions, text sorts by bytes, `avg` always has 16 decimals, time is always UTC, and creating a view reads its tables into memory once.
 
 ## Tests
 
 ```sh
 go test ./...
 ```
+
+The tests that need Postgres start their own throwaway one and are skipped if Postgres 17 is not installed.
