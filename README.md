@@ -2,6 +2,8 @@
 
 A database where the views are never stale. You write a SQL view once, and from then on every insert, update and delete adjusts its result instead of running the query again.
 
+![The page that runs the database, with a button to cut its power](docs/lab.png)
+
 The name is the idea. Inside the engine a change is a row with a weight: an insert is `+1`, a delete is the same row with `-1`, an update is one of each. Joins, groups and top-k lists take weighted rows in and pass weighted rows on, so the work depends on the size of the change and not on the size of the table.
 
 It can follow a real Postgres database and keep views over it, and you query it with `psql`. It is about 13,000 lines of Go with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
