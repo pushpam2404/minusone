@@ -159,11 +159,34 @@ func (d *Faulty) Rot(suffix string) (string, bool) {
 	return fmt.Sprintf("%s byte %d", name, at), true
 }
 
-// Files returns the name and size of every live file.
-func (d *Faulty) Files() map[string]int {
-	out := map[string]int{}
-	for name, n := range d.live {
-		out[name] = len(n.data)
+// FileInfo shows one file piece by piece.
+type FileInfo struct {
+	Name   string
+	Size   int
+	Pieces string // s: synced, u: written but not synced, z: turned into zeros
+}
+
+// Inspect lists every file in pieces of the given size. It works without power,
+// like looking at the platter.
+func (d *Faulty) Inspect(piece int) []FileInfo {
+	var out []FileInfo
+	for _, name := range names(d.live) {
+		n := d.live[name]
+		f := FileInfo{Name: name, Size: len(n.data)}
+		var state strings.Builder
+		for i := 0; i < len(n.data); i += piece {
+			end := min(i+piece, len(n.data))
+			switch {
+			case strings.Trim(string(n.data[i:end]), "\x00") == "":
+				state.WriteByte('z')
+			case end > n.synced:
+				state.WriteByte('u')
+			default:
+				state.WriteByte('s')
+			}
+		}
+		f.Pieces = state.String()
+		out = append(out, f)
 	}
 	return out
 }

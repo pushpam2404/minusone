@@ -3,3 +3,5 @@
 /data/
 *.test
 .DS_Store
+/web/minusone.wasm
+/web/wasm_exec.js

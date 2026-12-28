@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>minusone: pull the plug on a database</title>
+<meta name="description" content="A streaming SQL database written from scratch in Go, running in this page. Cut its power in the middle of a write and see what survives.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23c8371b'/><rect x='3' y='7' width='10' height='2' fill='white'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top ram">
+  <p class="name"><span class="minus" aria-hidden="true"></span>minusone</p>
+  <a href="https://github.com/pushpam2404/minusone">Source on GitHub</a>
+</header>
+
+<main>
+  <section class="intro ram">
+    <h1>Pull the plug on this database</h1>
+    <p>It is a SQL engine I wrote in Go, compiled to run in this page. A canteen is taking orders below, and the board of best sellers is a view that is adjusted with every order instead of being computed again.</p>
+  </section>
+
+  <section class="bench" aria-label="The running database">
+    <div class="panel ram" id="orders-panel">
+      <h2>orders <small>table</small></h2>
+      <table id="orders"><thead></thead><tbody></tbody></table>
+      <p class="foot" id="orders-foot"></p>
+    </div>
+    <div class="panel ram" id="changes-panel">
+      <h2>What moves between them</h2>
+      <ol id="changes" aria-live="off"></ol>
+      <p class="foot">An update is the old row at −1 and the new row at +1</p>
+    </div>
+    <div class="panel ram" id="board-panel">
+      <h2>board <small>view</small></h2>
+      <table id="board"><thead></thead><tbody></tbody></table>
+      <p class="foot" id="board-foot"></p>
+    </div>
+  </section>
+
+  <section class="disk" aria-label="The disk">
+    <div class="disk-head">
+      <h2>The disk <small>each square is 128 bytes</small></h2>
+      <ul class="legend">
+        <li><i class="q s"></i>synced</li>
+        <li><i class="q u"></i>written, not synced</li>
+        <li><i class="q z"></i>lost</li>
+      </ul>
+    </div>
+    <div id="files"></div>
+    <div class="plug">
+      <button id="power" type="button" disabled>Loading the engine</button>
+      <p id="status" role="status">1.8 MB of WebAssembly on its way</p>
+    </div>
+  </section>
+
+  <section class="under">
+    <div class="ram console">
+      <h2>Ask it something</h2>
+      <form id="form">
+        <label for="sql">SQL, including your own views</label>
+        <textarea id="sql" rows="4" spellcheck="false" autocapitalize="off">select item, sold, revenue from board where revenue > 500</textarea>
+        <div class="row">
+          <button type="submit" disabled>Run</button>
+          <button type="button" class="quiet" id="pause" aria-pressed="false">Pause the orders</button>
+          <span class="tries">Try
+            <button type="button" data-sql="create materialized view regulars as&#10;select table_no, count(*) as orders, max(at) as latest&#10;from orders where paid&#10;group by table_no having count(*) > 2">a view</button>
+            <button type="button" data-sql="explain select i.name, sum(o.qty)&#10;from items i left join orders o on o.item = i.id and o.paid&#10;group by i.name">explain</button>
+            <button type="button" data-sql="delete from orders where table_no = 4">a delete</button>
+          </span>
+        </div>
+      </form>
+      <div id="result" tabindex="0" aria-label="Result"></div>
+    </div>
+    <div class="cuts">
+      <h2>Power cuts so far</h2>
+      <ol id="cuts"><li class="none">None yet. The button is by the disk.</li></ol>
+    </div>
+  </section>
+
+  <section class="ram proof">
+    <h2>One plug pulled by hand proves little</h2>
+    <p>So the same engine runs on the same misbehaving disk without a page around it, driven by a seed. 1,500 seeds cut the power about 10,000 times and compare every view with a slow, obvious recomputation about 149,000 times. It takes half a minute, and any failure can be replayed from its number.</p>
+    <pre>go run ./cmd/minusone sim -runs 1500</pre>
+  </section>
+</main>
+<script src="wasm_exec.js"></script>
+<script type="module" src="lab.js"></script>
+</body>
+</html>

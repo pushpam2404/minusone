@@ -1,11 +1,11 @@
 package sim
 
 import (
-	"cmp"
 	"math/big"
 	"slices"
 	"sort"
 
+	"github.com/pushpam2404/minusone/internal/engine"
 	"github.com/pushpam2404/minusone/internal/flow"
 	"github.com/pushpam2404/minusone/internal/sql"
 	"github.com/pushpam2404/minusone/internal/value"
@@ -303,8 +303,35 @@ func counts(rows []value.Row) map[string]int64 {
 	return out
 }
 
-func sortedRows(rows []value.Row) []value.Row {
-	rows = slices.Clone(rows)
-	slices.SortFunc(rows, func(a, b value.Row) int { return cmp.Compare(value.Key(a), value.Key(b)) })
-	return rows
+// Check recomputes every view of a running engine from its tables and compares.
+// It returns how many views it checked.
+func Check(e *engine.Engine) (int, error) {
+	o := oracle{map[uint32]bag{}}
+	views := 0
+	for _, rel := range e.Relations() {
+		d, err := e.Contents(rel)
+		if err != nil {
+			return views, err
+		}
+		got := bag{}
+		stored := map[string]int64{}
+		for _, c := range d.Rows {
+			stored[value.Key(c.Row)] += c.N
+			got.rows = append(got.rows, c.Row)
+		}
+		if !rel.IsView() {
+			o.relations[rel.ID] = got
+			continue
+		}
+		want, err := o.eval(rel.Plan.Root)
+		if err != nil {
+			return views, err
+		}
+		if err := same(rel.Name, stored, counts(want.rows)); err != nil {
+			return views, err
+		}
+		o.relations[rel.ID] = want
+		views++
+	}
+	return views, nil
 }
