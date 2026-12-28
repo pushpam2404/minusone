@@ -6,7 +6,7 @@ A database where the views are never stale. You write a SQL view once, and from 
 
 The name is the idea. Inside the engine a change is a row with a weight: an insert is `+1`, a delete is the same row with `-1`, an update is one of each. Joins, groups and top-k lists take weighted rows in and pass weighted rows on, so the work depends on the size of the change and not on the size of the table.
 
-It can follow a real Postgres database and keep views over it, and you query it with `psql`. It is about 13,000 lines of Go with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
+It can follow a real Postgres database and keep views over it, and you query it with `psql` or a normal Postgres driver. It is about 15,000 lines of Go, plus tests, with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
 
 ```sql
 create table city   (id int primary key, name text not null);
@@ -45,7 +45,9 @@ MINUSONE_FOLLOW=postgres://user:password@host/db go run ./cmd/minusone serve -da
 
 It needs a data directory of its own, because the tables come from Postgres. The first start copies them, later ones continue where the last one stopped. Create your views in minusone as usual.
 
-There is also a page that runs the whole engine in your browser, with a button that cuts the power:
+`serve` only listens on your own machine until you set a password in `MINUSONE_PASSWORD`. `-tls-cert` and `-tls-key` turn on TLS.
+
+There is also [a page that runs the whole engine in your browser](https://pushpam2404.github.io/minusone/), with a button that cuts the power. To run it yourself:
 
 ```sh
 sh web/build.sh && python3 -m http.server -d web 8765
@@ -57,11 +59,11 @@ One row changes in a table of orders, and a grouped view over it has to be right
 
 | Rows in the table | Run the query again | Update the view, saved to disk | The same without waiting for the disk |
 |---:|---:|---:|---:|
-| 10,000 | 9.35 ms | 4.98 ms | 21 µs |
-| 100,000 | 109 ms | 4.98 ms | 19 µs |
-| 1,000,000 | 1,417 ms | 4.99 ms | 21 µs |
+| 10,000 | 13.3 ms | 5.00 ms | 26 µs |
+| 100,000 | 116 ms | 4.99 ms | 19 µs |
+| 1,000,000 | 1,559 ms | 4.99 ms | 23 µs |
 
-The query gets slower as the table grows and the update does not. Nearly all of the 5 ms is the disk confirming the write. Writers that arrive together share that wait: one writer gets 200 commits per second, 64 writers get 3,109.
+The query gets slower as the table grows and the update does not. Nearly all of the 5 ms is the disk confirming the write. Writers that arrive together share that wait: one writer gets 199 commits per second, 64 writers get 2,991.
 
 ## Does it survive a crash?
 
@@ -78,7 +80,7 @@ go run ./cmd/minusone sim -runs 1500       # 13 to 30 seconds on an M4 laptop
 go run ./cmd/minusone sim -seed 15         # one run, with every statement and disk operation printed
 ```
 
-1,500 seeds are about 137,000 commits, 10,000 power cuts and 149,000 comparisons.
+1,500 seeds are about 137,000 commits, 10,000 power cuts and 151,000 comparisons.
 
 To check that the simulator would notice a broken database, I broke it on purpose in nine ways, such as skipping an fsync, swapping the order inside a join, or saving the upstream position separately from the data. It caught all nine within the first 10 seeds.
 
@@ -93,10 +95,10 @@ The simulator covers power cuts. For the real program, `TestKill` covers sudden 
 `minusone compare` writes random tables, queries and views, runs them here and in a throwaway Postgres 17, and compares the results:
 
 ```sh
-go run ./cmd/minusone compare -seeds 2000    # about 20 seconds
+go run ./cmd/minusone compare -seeds 2000    # about 30 seconds
 ```
 
-That is 130,000 queries with no wrong result. In 256 of them only one side reports a division by zero (195 times minusone, 61 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order.
+That is 130,000 comparisons with no wrong result. In 232 of them, from 66 different queries, only one side reports a division by zero (208 times minusone, 24 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order. The queries include subqueries and window functions, and a separate test runs about 100 hand-written ones the same way.
 
 Building this turned up differences in how SQL is read. I fixed eight: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
@@ -123,11 +125,21 @@ table changes (+1 / -1) ─────────────────┘
 
 ## What it speaks
 
-`SELECT` with inner and left joins, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION ALL`, `WITH`, subqueries in `FROM`, `ORDER BY ... LIMIT`, `count`, `sum`, `avg`, `min`, `max`, `count(distinct)`, `FILTER`, `CASE` and a small set of functions. Views can read other views. `INSERT`, `UPDATE`, `DELETE` and transactions work on tables.
+Queries: inner and left joins, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `WITH`, subqueries anywhere (`EXISTS`, `IN`, scalar, correlated), window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value` and the aggregates, with `ROWS` frames), `ORDER BY ... LIMIT`, `FILTER`, `CASE` and the common text, number and date functions. All of it works in a view that stays current, and views can read other views. `INSERT`, `UPDATE`, `DELETE` and transactions work on tables, with or without a primary key.
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`.
 
-Known limits: `serve` has no password, so keep it on localhost. `\d` in `psql` does not work, and I have not tested language drivers. The precision in `numeric(p,s)` is not enforced, only the scale. A column joined with `USING` has to be named with its table. Every table needs a primary key, there are no window functions or subqueries inside expressions, text sorts by bytes, `avg` always has 16 decimals, time is always UTC, and creating a view reads its tables into memory once.
+Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The first and last have a test in this repo.
+
+### What it does not do
+
+- **SQL:** no `RIGHT`, `FULL` or `NATURAL JOIN`, `EXCEPT`, `INTERSECT`, `DISTINCT ON`, `RANGE` frames, `INSERT ... SELECT`, column defaults, checks or foreign keys. You get an error that says so. `now()` and `random()` are refused because a view over them could not stay right.
+- **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. If a statement in a driver's pipeline fails, the ones before it are kept.
+- **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result.
+- **Following Postgres:** while the first copy runs you can see part of a table. One upstream transaction can be 512 MB at most.
+- **One machine:** there is no replication and no failover.
+
+A data directory made before windows and subqueries were added has an older layout and is refused. Delete it and start again.
 
 ## Tests
 
