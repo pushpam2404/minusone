@@ -15,6 +15,8 @@ create materialized view sales as
   from city c left join orders o on o.city = c.id and o.status = 'paid'
   group by c.name;
 
+insert into city values (1, 'Pune');
+insert into orders values (3, 1, 10.50, 'new');
 update orders set status = 'paid' where id = 3;   -- sales is already right when this returns
 ```
 
@@ -27,7 +29,7 @@ go run ./cmd/minusone serve          # in one terminal
 psql -h localhost -p 5433            # in another
 ```
 
-Paste the SQL above, then run `subscribe to sales;` and change an order from a second `psql`. The change shows up as rows with `+1` and `-1`.
+Paste the SQL above, then run `subscribe to sales;` and, from a second `psql`, `update orders set amount = 20 where id = 3;`. The change shows up as rows with `+1` and `-1`.
 
 To follow a Postgres database, it needs `wal_level = logical` and a publication:
 
@@ -36,10 +38,10 @@ create publication minusone for table city, orders;
 ```
 
 ```sh
-MINUSONE_FOLLOW=postgres://user:password@host/db go run ./cmd/minusone serve
+MINUSONE_FOLLOW=postgres://user:password@host/db go run ./cmd/minusone serve -data data/shop
 ```
 
-The first start copies the tables, later ones continue where the last one stopped. Create your views in minusone as usual.
+It needs a data directory of its own, because the tables come from Postgres. The first start copies them, later ones continue where the last one stopped. Create your views in minusone as usual.
 
 There is also a page that runs the whole engine in your browser, with a button that cuts the power:
 
@@ -49,7 +51,7 @@ sh web/build.sh && python3 -m http.server -d web 8765
 
 ## How much does it save?
 
-One row changes in a table of orders, and a grouped view over it has to be right again. Measured on an M4 laptop with `go run ./cmd/minusone bench`:
+One row changes in a table of orders, and a grouped view over it has to be right again. Measured on an M4 laptop with `go run ./cmd/minusone bench`. Both sides are minusone: this compares running its own query with updating its own view, not minusone with Postgres.
 
 | Rows in the table | Run the query again | Update the view, saved to disk | The same without waiting for the disk |
 |---:|---:|---:|---:|
@@ -82,7 +84,7 @@ To check that the simulator would notice a broken database, I broke it on purpos
 
 - **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 15 fails.
 
-The real program gets the same treatment. `TestKill` starts it against a real Postgres, kills it with `kill -9` 25 times while Postgres keeps taking writes, and checks that the view ends up equal to the same query run in Postgres.
+The simulator covers power cuts. For the real program, `TestKill` covers sudden death of the process: it starts minusone against a real Postgres, kills it with `kill -9` 25 times while Postgres keeps taking writes, and checks that the view ends up equal to the same query run in Postgres.
 
 ## Are the answers right?
 
@@ -92,9 +94,9 @@ The real program gets the same treatment. `TestKill` starts it against a real Po
 go run ./cmd/minusone compare -seeds 2000    # about 20 seconds
 ```
 
-That is 130,000 queries with no wrong result. In 83 of them only minusone reports a division by zero, because it computes a column that Postgres notices nobody reads.
+That is 130,000 queries with no wrong result. In 256 of them only one side reports a division by zero (195 times minusone, 61 times Postgres). In the ones I looked at, the two had evaluated the parts of a query in a different order.
 
-Building this turned up eight differences, all fixed: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
+Building this turned up differences in how SQL is read. I fixed eight: `'a' || 1 + 2` grouped the wrong way, `a < b = c` was accepted, `LIMIT ALL` was not, and a few casts and types did not match.
 
 ### What it cannot promise
 
@@ -123,7 +125,7 @@ table changes (+1 / -1) ─────────────────┘
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`.
 
-Known limits: `serve` has no password, so keep it on localhost. `\d` in `psql` does not work, and I have not tested language drivers. Every table needs a primary key, there are no window functions or subqueries inside expressions, text sorts by bytes, `avg` always has 16 decimals, time is always UTC, and creating a view reads its tables into memory once.
+Known limits: `serve` has no password, so keep it on localhost. `\d` in `psql` does not work, and I have not tested language drivers. The precision in `numeric(p,s)` is not enforced, only the scale. A column joined with `USING` has to be named with its table. Every table needs a primary key, there are no window functions or subqueries inside expressions, text sorts by bytes, `avg` always has 16 decimals, time is always UTC, and creating a view reads its tables into memory once.
 
 ## Tests
 
