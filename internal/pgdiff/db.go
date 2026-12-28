@@ -26,6 +26,7 @@ func newPair(pg *conn, seed uint64) (*pair, error) {
 	if err != nil {
 		return nil, err
 	}
+	e.LoadChunk = 7
 	p := &pair{e: e, s: e.Session(), pg: pg}
 	if _, err := pg.exec("rollback; drop schema public cascade; create schema public"); err != nil {
 		return nil, err
@@ -67,7 +68,9 @@ func code(err error) string {
 }
 
 // runtime says whether an error came from the data and not from the statement.
-func runtime(err error) bool { return strings.HasPrefix(code(err), "22") }
+func runtime(err error) bool {
+	return strings.HasPrefix(code(err), "22") || code(err) == "21000"
+}
 
 func (p *pair) ask(query string) (mine, theirs answer) {
 	r, err := p.s.Run(query)

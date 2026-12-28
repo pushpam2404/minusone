@@ -52,7 +52,7 @@ func show(row value.Row) string {
 // stored loads the base tables from the engine for the oracle, and computes
 // every view from them.
 func (r *run) stored() (map[string]*flow.Relation, oracle, error) {
-	o := oracle{map[uint32]bag{}}
+	o := newOracle()
 	byName := map[string]*flow.Relation{}
 	for _, rel := range r.e.Relations() {
 		byName[rel.Name] = rel

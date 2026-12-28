@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"math/big"
 	"slices"
 	"sort"
@@ -44,9 +45,20 @@ func (b *bag) take(o bag) {
 
 type oracle struct {
 	relations map[uint32]bag
+	shared    map[*flow.Shared]bag
 }
 
+func newOracle() oracle { return oracle{map[uint32]bag{}, map[*flow.Shared]bag{}} }
+
 func (o oracle) eval(n flow.Node) (bag, error) {
+	if s, ok := n.(*flow.Shared); ok {
+		if b, ok := o.shared[s]; ok {
+			return bag{rows: b.rows}, nil // errors count once
+		}
+		b, err := o.eval(s.In)
+		o.shared[s] = b
+		return b, err
+	}
 	var kids []bag
 	_, nodes := n.Describe()
 	var out bag
@@ -100,6 +112,10 @@ func (o oracle) eval(n flow.Node) (bag, error) {
 		return out, join(&out, n, kids[0].rows, kids[1].rows)
 	case *flow.Aggregate:
 		return out, aggregate(&out, n, kids[0].rows)
+	case *flow.Window:
+		return out, window(&out, n, kids[0].rows)
+	default:
+		return out, fmt.Errorf("the oracle does not know %T", n)
 	}
 	return out, nil
 }
@@ -117,51 +133,170 @@ func evalRow(exprs []flow.Expr, in value.Row) (value.Row, error) {
 }
 
 func topK(out *bag, n *flow.TopK, in []value.Row) error {
-	type entry struct {
-		by  value.Row
-		row value.Row
+	parts, err := partitions(out, in, n.By, n.Keys, nil)
+	if err != nil {
+		return err
 	}
-	var all []entry
+	for _, all := range parts {
+		from := min(int(n.Offset), len(all))
+		to := len(all)
+		if n.Limit >= 0 {
+			to = min(from+int(n.Limit), len(all))
+		}
+		for _, e := range all[from:to] {
+			out.rows = append(out.rows, e.row)
+		}
+	}
+	return nil
+}
+
+type entry struct {
+	by  value.Row
+	row value.Row
+}
+
+func before(keys []flow.SortKey, a, b entry) int {
+	for k, key := range keys {
+		x, y := a.by[k], b.by[k]
+		if x.IsNull() != y.IsNull() {
+			return 1 - 2*b2i(x.IsNull() == key.NullsFirst)
+		}
+		if c := value.Compare(x, y); c != 0 {
+			return c * (1 - 2*b2i(key.Desc))
+		}
+	}
+	return 0
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// partitions splits rows by some values and sorts each part. A row for which
+// something fails, args included, is left out.
+func partitions(out *bag, in []value.Row, by []flow.Expr, keys []flow.SortKey, args []flow.Expr) (map[string][]entry, error) {
+	order := make([]flow.Expr, len(keys))
+	for i, k := range keys {
+		order[i] = k.Expr
+	}
+	parts := map[string][]entry{}
 	for _, r := range in {
-		by := value.Row{}
-		var err error
-		for _, k := range n.Keys {
-			var v value.Value
-			if v, err = k.Expr.Eval(r); err != nil {
-				break
-			}
-			by = append(by, v)
+		part, err := evalRow(by, r)
+		var sortBy value.Row
+		if err == nil {
+			sortBy, err = evalRow(order, r)
+		}
+		if err == nil {
+			_, err = evalRow(args, r)
 		}
 		if err != nil {
 			if err := out.fail(err, 1); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
-		all = append(all, entry{by, r})
+		parts[value.Key(part)] = append(parts[value.Key(part)], entry{sortBy, r})
 	}
-	sort.SliceStable(all, func(i, j int) bool {
-		a, b := all[i], all[j]
-		for k, key := range n.Keys {
-			x, y := a.by[k], b.by[k]
-			if x.IsNull() != y.IsNull() {
-				return x.IsNull() == key.NullsFirst
+	for _, all := range parts {
+		sort.SliceStable(all, func(i, j int) bool {
+			if c := before(keys, all[i], all[j]); c != 0 {
+				return c < 0
 			}
-			if c := value.Compare(x, y); c != 0 {
-				return (c < 0) != key.Desc
+			return slices.CompareFunc(all[i].row, all[j].row, value.Compare) < 0
+		})
+	}
+	return parts, nil
+}
+
+// window works out every function for every row from scratch.
+func window(out *bag, n *flow.Window, in []value.Row) error {
+	var args []flow.Expr
+	for _, f := range n.Fns {
+		args = append(args, f.Args...)
+	}
+	parts, err := partitions(out, in, n.By, n.Keys, args)
+	if err != nil {
+		return err
+	}
+	for _, all := range parts {
+		for i, e := range all {
+			row := slices.Clone(e.row)
+			for _, f := range n.Fns {
+				v, err := windowValue(n, f, all, i)
+				if err != nil {
+					return err
+				}
+				row = append(row, v)
 			}
+			out.rows = append(out.rows, row)
 		}
-		return slices.CompareFunc(a.row, b.row, value.Compare) < 0
-	})
-	from := min(int(n.Offset), len(all))
-	to := len(all)
-	if n.Limit >= 0 {
-		to = min(from+int(n.Limit), len(all))
-	}
-	for _, e := range all[from:to] {
-		out.rows = append(out.rows, e.row)
 	}
 	return nil
+}
+
+func windowValue(n *flow.Window, f flow.WindowFn, all []entry, i int) (value.Value, error) {
+	arg := func(at, k int) (value.Value, error) { return f.Args[k].Eval(all[at].row) }
+	smaller, distinct, lastPeer := 0, 0, i
+	for j := range all {
+		switch c := before(n.Keys, all[j], all[i]); {
+		case c < 0:
+			smaller++
+			if j == 0 || before(n.Keys, all[j-1], all[j]) != 0 {
+				distinct++
+			}
+		case c == 0:
+			lastPeer = j
+		}
+	}
+	var frame []int
+	for j := range all {
+		if f.Frame == nil && j <= lastPeer || f.Frame != nil && j-i >= f.Frame.From && j-i <= f.Frame.To {
+			frame = append(frame, j)
+		}
+	}
+	switch f.Fn {
+	case "row_number":
+		return value.OfInt(int64(i + 1)), nil
+	case "rank":
+		return value.OfInt(int64(smaller + 1)), nil
+	case "dense_rank":
+		return value.OfInt(int64(distinct + 1)), nil
+	case "lag", "lead":
+		by, err := arg(i, 1)
+		if err != nil || by.IsNull() {
+			return value.Value{}, err
+		}
+		at := i + int(by.I)*(1-2*b2i(f.Fn == "lag"))
+		if at < 0 || at >= len(all) {
+			return arg(i, 2)
+		}
+		return arg(at, 0)
+	case "first_value", "last_value":
+		if len(frame) == 0 {
+			return value.Value{}, nil
+		}
+		if f.Fn == "first_value" {
+			return arg(frame[0], 0)
+		}
+		return arg(frame[len(frame)-1], 0)
+	}
+	var vals []value.Value
+	for _, j := range frame {
+		v := value.OfBool(true)
+		if f.Agg.Arg.Eval != nil {
+			var err error
+			if v, err = arg(j, 0); err != nil {
+				return v, err
+			}
+		}
+		if !v.IsNull() {
+			vals = append(vals, v)
+		}
+	}
+	return fold(f.Agg, vals), nil
 }
 
 func join(out *bag, n *flow.Join, left, right []value.Row) error {
@@ -179,6 +314,10 @@ func join(out *bag, n *flow.Join, left, right []value.Row) error {
 	}
 	for _, l := range left {
 		lk, err := evalRow(n.LKeys, l)
+		if err != nil && n.Quiet {
+			out.rows = append(out.rows, slices.Concat(l, make(value.Row, n.RWidth)))
+			continue
+		}
 		if err != nil {
 			if err := out.fail(err, 1); err != nil {
 				return err
@@ -189,7 +328,8 @@ func join(out *bag, n *flow.Join, left, right []value.Row) error {
 		for i, r := range rrows {
 			equal := true
 			for k := range lk {
-				equal = equal && !lk[k].IsNull() && !rkeys[i][k].IsNull() && value.Compare(lk[k], rkeys[i][k]) == 0
+				bothNull := lk[k].IsNull() && rkeys[i][k].IsNull()
+				equal = equal && (bothNull && k < n.NullSafe || !lk[k].IsNull() && !rkeys[i][k].IsNull() && value.Compare(lk[k], rkeys[i][k]) == 0)
 			}
 			if !equal {
 				continue
@@ -306,7 +446,7 @@ func counts(rows []value.Row) map[string]int64 {
 // Check recomputes every view of a running engine from its tables and compares.
 // It returns how many views it checked.
 func Check(e *engine.Engine) (int, error) {
-	o := oracle{map[uint32]bag{}}
+	o := newOracle()
 	views := 0
 	for _, rel := range e.Relations() {
 		d, err := e.Contents(rel)

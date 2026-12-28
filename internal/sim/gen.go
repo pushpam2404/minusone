@@ -17,6 +17,7 @@ type Gen struct {
 	Risky bool
 	views []relation
 	alias int
+	flat  bool // no subqueries in the expression being written
 }
 
 type relation struct {
@@ -164,6 +165,11 @@ func (g *Gen) expr(sc scope, k value.Kind, depth int) string {
 		return "(" + Literal(v, t) + ")"
 	}
 	d := depth - 1
+	if !g.flat && g.chance(12) {
+		if q := g.subquery(sc, k, d); q != "" {
+			return q
+		}
+	}
 	sub := func(k value.Kind) string { return g.expr(sc, k, d) }
 	if g.chance(5) {
 		return pick(g,
@@ -218,6 +224,73 @@ func (g *Gen) expr(sc scope, k value.Kind, depth int) string {
 		"("+sub(x)+pick(g, "", " not")+" in ("+sub(x)+", "+sub(x)+"))",
 		"("+sub(x)+pick(g, "", " not")+" between "+sub(x)+" and "+sub(x)+")",
 		"("+sub(value.Text)+pick(g, "", " not")+pick(g, " like ", " ilike ")+pick(g, "'%x%'", "'_y'", "'%'", "'a\\%b'", "'%e_a'")+")")
+}
+
+// subquery writes a subquery inside an expression. Most use a column of sc.
+func (g *Gen) subquery(sc scope, k value.Kind, depth int) string {
+	alias := g.name("r")
+	from := pick(g, Tables...) + " " + alias
+	inner := qualified(alias, baseColumns)
+	both := append(append(scope{}, sc...), inner...)
+	where := ""
+	if g.chance(3) {
+		where = " where " + g.expr(both, value.Bool, min(depth, 1))
+	} else if c, ok := g.col(sc, value.Int); ok && !g.chance(4) {
+		where = " where " + alias + pick(g, ".id", ".a", ".a", ".b") + pick(g, " = ", " = ", " < ") + c
+	}
+	if k == value.Bool && !g.chance(4) {
+		if g.chance(2) {
+			return "(" + pick(g, "", "not ") + "exists (select 1 from " + from + where + "))"
+		}
+		x := pick(g, value.Int, value.Numeric, value.Text)
+		c, _ := g.col(inner, x)
+		return "(" + g.expr(sc, x, 0) + pick(g, "", " not") + " in (select " + c + " from " + from + where + "))"
+	}
+	c, _ := g.col(inner, k)
+	if g.chance(3) {
+		return "(select " + c + " from " + from + where + " order by " + c + pick(g, "", " desc", " nulls first") + " limit 1)"
+	}
+	if k == value.Int && g.chance(2) {
+		return "(select count(*)" + pick(g, "", " + 1") + " from " + from + where + ")"
+	}
+	if k == value.Bool {
+		return ""
+	}
+	return "(select " + pick(g, "min", "max") + "(" + c + ") from " + from + where + ")"
+}
+
+// window writes a window function. Where ties would let the answer vary, every
+// column takes part in the order.
+func (g *Gen) window(sc scope) (string, value.Kind) {
+	over := "over ("
+	if g.chance(2) {
+		over += "partition by " + g.expr(sc, pick(g, kinds...), 0) + " "
+	}
+	k := pick(g, value.Int, value.Numeric, value.Text, value.Time)
+	order := "order by " + g.expr(sc, k, 0) + pick(g, "", " desc", " nulls first", " desc nulls last")
+	arg := g.expr(sc, k, 1)
+	switch g.rng.IntN(3) {
+	case 0:
+		return pick(g, "rank()", "dense_rank()", "count(*)") + " " + over + order + ")", value.Int
+	case 1:
+		if g.chance(3) {
+			order = ""
+		}
+		return pick(g, "min", "max") + "(" + arg + ") " + over + order + ")", k
+	}
+	for _, c := range sc {
+		order += ", " + c.name
+	}
+	if g.chance(2) {
+		return pick(g, "lag", "lead") + "(" + arg + pick(g, "", ", 1", ", 2") + ") " + over + order + ")", k
+	}
+	frame := pick(g, "", " rows 1 preceding", " rows between 1 preceding and 2 following",
+		" rows between current row and unbounded following", " rows between unbounded preceding and 1 preceding")
+	if g.chance(2) {
+		return pick(g, "first_value", "last_value", "min") + "(" + arg + ") " + over + order + frame + ")", k
+	}
+	n := g.expr(sc, value.Int, 0)
+	return pick(g, "row_number()", "count(*)", "count("+n+")") + " " + over + order + ")", value.Int
 }
 
 func (g *Gen) name(prefix string) string {
@@ -280,7 +353,9 @@ func (g *Gen) query(depth int) (string, []column, int) {
 		}
 		both := append(append(scope{}, sc...), rsc...)
 		if g.chance(3) {
+			g.flat = true
 			on = append(on, g.expr(both, value.Bool, 1))
+			g.flat = false
 		}
 		if len(on) == 0 {
 			on = []string{"true"}
@@ -302,7 +377,12 @@ func (g *Gen) query(depth int) (string, []column, int) {
 	for range 1 + g.rng.IntN(4) {
 		k := pick(g, kinds...)
 		c := column{g.name("c"), typeOf(k)}
-		items = append(items, g.expr(sc, k, 2)+" as "+c.name)
+		e := g.expr(sc, k, 2)
+		if g.chance(8) {
+			e, k = g.window(sc)
+			c.typ = typeOf(k)
+		}
+		items = append(items, e+" as "+c.name)
 		cols = append(cols, c)
 	}
 	head := "select "
@@ -357,7 +437,9 @@ func (g *Gen) grouped(from string, sc scope) (string, []column) {
 	var cols []column
 	for range g.rng.IntN(3) {
 		k := pick(g, kinds...)
+		g.flat = true
 		e := g.expr(sc, k, 1)
+		g.flat = false
 		if !hasColumn.MatchString(e) { // Postgres refuses constants here
 			continue
 		}

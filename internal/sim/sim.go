@@ -165,6 +165,7 @@ func (r *run) start() error {
 		e, err := engine.Open(r.disk, r.options())
 		if err == nil {
 			r.e = e
+			e.LoadChunk = 1 + r.rng.IntN(20)
 			if err = r.recovered(); err == nil {
 				err = r.schema()
 			}
