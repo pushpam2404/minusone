@@ -11,6 +11,12 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - name: Install the drivers that the tests run against the server
+        run: |
+          python3 -m venv "$RUNNER_TEMP/drivers/venv"
+          "$RUNNER_TEMP/drivers/venv/bin/pip" install --quiet 'psycopg[binary]' asyncpg
+          npm install --silent --prefix "$RUNNER_TEMP/drivers" pg
+          echo "MINUSONE_DRIVERS=$RUNNER_TEMP/drivers" >> "$GITHUB_ENV"
       - run: go vet ./...
       - run: go test ./...
       - run: go run ./cmd/minusone sim -runs 1000

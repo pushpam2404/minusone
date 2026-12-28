@@ -10,14 +10,15 @@ import (
 
 // The scripts in testdata run real drivers against the server. MINUSONE_DRIVERS
 // names a directory with a Python virtualenv in venv (pip install
-// 'psycopg[binary]') and node_modules (npm install pg). Keep it out of the
+// 'psycopg[binary]' asyncpg) and node_modules (npm install pg). Keep it out of the
 // repository:
 //
-//	python3 -m venv $DIR/venv && $DIR/venv/bin/pip install 'psycopg[binary]' && npm install --prefix $DIR pg
+//	python3 -m venv $DIR/venv && $DIR/venv/bin/pip install 'psycopg[binary]' asyncpg && npm install --prefix $DIR pg
 func TestDrivers(t *testing.T) {
 	dir := os.Getenv("MINUSONE_DRIVERS")
 	for _, d := range []struct{ name, program, check, script string }{
 		{"psycopg", filepath.Join(dir, "venv/bin/python"), "import psycopg", "testdata/psycopg_driver.py"},
+		{"asyncpg", filepath.Join(dir, "venv/bin/python"), "import asyncpg", "testdata/asyncpg_driver.py"},
 		{"node-pg", "node", "require('pg')", "testdata/node_driver.js"},
 	} {
 		t.Run(d.name, func(t *testing.T) {
