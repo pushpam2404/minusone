@@ -43,4 +43,3 @@ func (g *Gen) window(sc scope) (string, value.Kind) {
 	n := g.expr(sc, value.Int, 0)
 	return pick(g, "row_number()", "count(*)", "count("+n+")") + " " + over + order + ")", value.Int
 }
-

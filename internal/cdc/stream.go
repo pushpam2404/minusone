@@ -253,7 +253,7 @@ func (s *stream) relation(d *decoder) error {
 	same := int(d.uint16()) == len(r.Columns)
 	for i := 0; same && i < len(r.Columns); i++ {
 		flags, column := d.byte(), d.string()
-		typ, err := columnType(d.uint32(), int32(d.uint32()))
+		typ, err := s.up.columnType(d.uint32(), int32(d.uint32()))
 		same = err == nil && column == r.Columns[i].Name && typ == r.Columns[i].Type &&
 			(identity == 'f' || (flags&1 == 1) == slices.Contains(r.Key, i))
 	}

@@ -156,4 +156,3 @@ func rat(v value.Value, t value.Type) *big.Rat {
 	}
 	return new(big.Rat).SetFrac(v.N, value.Pow10(t.Mod))
 }
-

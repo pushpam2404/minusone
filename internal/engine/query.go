@@ -39,6 +39,9 @@ func query(scratch *kv.Tx, cat *catalog, q *sql.Query) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cat.copied(scratch, plan.Reads...); err != nil {
+		return nil, err
+	}
 	d, err := plan.Root.Step(&flow.Ctx{Tx: scratch, Init: true, State: flow.StatePrefix(^uint32(0))})
 	if err != nil {
 		return nil, err

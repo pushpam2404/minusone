@@ -78,8 +78,21 @@ func TestLimits(t *testing.T) {
 	if pos, _ := e.Position(origin); pos != 0 {
 		t.Fatal("a half copy has a position")
 	}
-	if got := local(t, e, "SELECT count(*) FROM a"); got[0] != "12000" {
-		t.Fatal("rows before the restart:", got)
+	// The rows are there, but nobody may read half a table, not even through a view.
+	d, err := e.Contents(owned(e, origin)["a"])
+	if err != nil || len(d.Rows) != 12000 {
+		t.Fatal("rows before the restart:", len(d.Rows), err)
+	}
+	if got := local(t, e, "CREATE MATERIALIZED VIEW half AS SELECT count(*) AS n FROM a"); got != nil {
+		t.Fatal(got)
+	}
+	for _, q := range []string{"SELECT count(*) FROM a", "SELECT * FROM half", "SELECT 1 FROM b"} {
+		if got := local(t, e, q); !strings.Contains(got[0], "still being copied") {
+			t.Fatal(q, got)
+		}
+	}
+	if _, err := e.Subscribe("half"); err == nil || !strings.Contains(err.Error(), "still being copied") {
+		t.Fatal("subscribed to half a table:", err)
 	}
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
@@ -105,6 +118,9 @@ func TestLimits(t *testing.T) {
 	s.exec("INSERT INTO a VALUES (1, 'NaN', 'infinity', 2)", "UPDATE a SET n = 'NaN', strict = 3 WHERE id = 200",
 		"INSERT INTO a VALUES (2, 1.5, '2026-01-02 00:00:00+00', 4)")
 	same("streaming")
+	if got := local(t, e, "SELECT * FROM half"); !slices.Equal(got, s.rows("SELECT count(*) FROM a")) {
+		t.Fatal("view made during the copy:", got)
+	}
 
 	s.exec("INSERT INTO a (id, strict) VALUES (3, 'NaN')")
 	if err := f.wait(); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
@@ -121,6 +137,34 @@ func TestLimits(t *testing.T) {
 	if left := s.rows("SELECT slot_name FROM pg_replication_slots"); len(left) != 0 {
 		t.Fatal("slots left behind:", left)
 	}
+}
+
+func TestTypes(t *testing.T) {
+	s := startPostgres(t)
+	row := "'ab', '{\"a\": 1}', '{\"b\": [2]}', '2026-02-03', '2026-02-03 04:05:06.5', 'low')"
+	s.exec(
+		"CREATE TYPE level AS ENUM ('low', 'high')",
+		"CREATE TABLE kinds (id uuid PRIMARY KEY, c char(5), j json, b jsonb, d date, at timestamp, l level, f float8)",
+		"INSERT INTO kinds VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', "+row,
+		"CREATE PUBLICATION k FOR TABLE kinds (id, c, j, b, d, at, l)",
+	)
+	e := open(t, t.TempDir())
+	url := "postgres://postgres@/app?port=" + port + "&host=" + filepath.Dir(s.data)
+	follow(t, e, Config{URL: url, Publication: "k", Slot: "k"})
+	same := func(step string) {
+		t.Helper()
+		want := s.rows("SELECT id, c::text, j, b, d, at || '+00', l FROM kinds")
+		deadline := time.Now().Add(8 * time.Second)
+		for !slices.Equal(local(t, e, "SELECT * FROM kinds"), want) {
+			if time.Now().After(deadline) {
+				t.Fatal(step, local(t, e, "SELECT * FROM kinds"), want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	same("copy")
+	s.exec("INSERT INTO kinds VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', "+row, "UPDATE kinds SET l = 'high', c = 'x' WHERE id < 'b0000000-0000-0000-0000-000000000000'")
+	same("stream")
 }
 
 func TestTransactionLimit(t *testing.T) {

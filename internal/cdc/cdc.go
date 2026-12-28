@@ -26,8 +26,8 @@ type follower struct {
 	origin string // also the name the position is stored under
 	log    func(string, ...any)
 
-	required map[column]bool // NOT NULL upstream, as of the last describe
-	warned   map[column]bool // columns already logged as holding NULL for NaN or infinity
+	up     upstream        // as of the last describe
+	warned map[column]bool // columns already logged as holding NULL for NaN or infinity
 }
 
 // Follow copies the published tables on its first run and then applies every

@@ -30,6 +30,9 @@ func (e *Engine) Subscribe(name string) (*Subscription, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.cat.copied(s.snap, r.ID); err != nil {
+		return nil, err
+	}
 	d, err := (&flow.Source{Rel: r.ID, Counted: r.Counted()}).Step(&flow.Ctx{Tx: e.db.Fork(s.snap), Init: true})
 	if err != nil {
 		return nil, err

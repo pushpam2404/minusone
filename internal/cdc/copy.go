@@ -19,7 +19,7 @@ const (
 //
 // The position is stored only after the last row, so a copy that stops half way
 // leaves it at zero and the next session empties the tables and starts over.
-// Readers can see the rows committed so far.
+// Until then the engine refuses to read them.
 func (f *follower) snapshot(c *conn) (pos uint64, err error) {
 	// Fail on a bad table before leaving a slot behind.
 	if _, err := f.describe(c); err != nil {
@@ -63,20 +63,19 @@ func (f *follower) snapshot(c *conn) (pos uint64, err error) {
 	})
 }
 
-// prepare leaves one empty table here for each published one, in one commit.
-//
-// shortcut: Truncate holds every removed row in memory, so starting over after a
-// large partial copy is not bounded. The engine needs a chunked truncate.
+// prepare leaves one empty table here for each published one.
 func (f *follower) prepare(tables []table) error {
 	have := owned(f.e, f.origin)
+	for _, r := range have {
+		if err := f.e.Empty(r, copyRows); err != nil {
+			return err
+		}
+	}
 	return f.e.Write(func(w *engine.Writer) error {
 		for _, t := range tables {
 			if r := have[t.stmt.Name]; r != nil {
 				delete(have, t.stmt.Name)
 				if matches(r, t.stmt) {
-					if err := w.Truncate(r); err != nil {
-						return err
-					}
 					continue
 				}
 				if err := w.Drop(&sql.Drop{Name: r.Name}); err != nil {

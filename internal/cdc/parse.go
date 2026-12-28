@@ -12,6 +12,10 @@ type column struct{ table, name string }
 // parse reads one value from Postgres. NaN and the infinities have no form in
 // the engine, so they load as NULL where upstream allows NULL.
 func (f *follower) parse(table, name string, typ value.Type, s string) (value.Value, error) {
+	at := column{table, name}
+	if f.up.padded[at] {
+		s = strings.TrimRight(s, " ")
+	}
 	v, err := value.Parse(s, typ)
 	if err == nil {
 		return v, nil
@@ -19,8 +23,7 @@ func (f *follower) parse(table, name string, typ value.Type, s string) (value.Va
 	if !special(typ, s) {
 		return v, fmt.Errorf("table %q, column %q: %w", table, name, err)
 	}
-	at := column{table, name}
-	if f.required[at] {
+	if f.up.required[at] {
 		return v, fmt.Errorf("table %q, column %q: %s cannot be stored here and the column is NOT NULL", table, name, s)
 	}
 	if !f.warned[at] {

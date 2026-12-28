@@ -36,6 +36,31 @@ func position(s flow.Reader, source string) (uint64, error) {
 	return binary.BigEndian.Uint64(b), nil
 }
 
+// copied fails if a relation reads a table whose first copy is not over, which is
+// until its source has a position. Half a table looks like a wrong answer.
+func (c *catalog) copied(s flow.Reader, ids ...uint32) error {
+	for _, id := range ids {
+		r := c.byID[id]
+		if r.IsView() {
+			if err := c.copied(s, r.Plan.Reads...); err != nil {
+				return err
+			}
+			continue
+		}
+		if r.Origin == "" {
+			continue
+		}
+		at, err := position(s, r.Origin)
+		if err != nil {
+			return err
+		}
+		if at == 0 {
+			return sql.Errorf("55000", "table %q is still being copied from its source, try again in a moment", r.Name)
+		}
+	}
+	return nil
+}
+
 // SetPosition records how far a source has been applied.
 func (w *Writer) SetPosition(source string, pos uint64) {
 	w.tx.Put(sourcePrefix+source, binary.BigEndian.AppendUint64(nil, pos))
@@ -64,6 +89,21 @@ func (e *Engine) Ingest(source string, txs []SourceTx) error {
 		w.SetPosition(source, at)
 		return nil
 	})
+}
+
+// Empty removes every row of a table that follows a source, in commits of at most
+// this many rows.
+func (e *Engine) Empty(r *flow.Relation, most int) error {
+	for {
+		var removed int
+		err := e.Write(func(w *Writer) (err error) {
+			removed, err = w.truncate(r, most)
+			return err
+		})
+		if err != nil || removed < most {
+			return err
+		}
+	}
 }
 
 // Apply makes one upstream change to a table.

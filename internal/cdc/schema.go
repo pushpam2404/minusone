@@ -19,6 +19,13 @@ type table struct {
 	from string // the SELECT that copies it
 }
 
+// upstream is what the engine's own types do not say about the published columns.
+type upstream struct {
+	required map[column]bool // NOT NULL
+	padded   map[column]bool // char(n), whose trailing spaces mean nothing
+	enums    map[uint32]bool // type OIDs
+}
+
 func ident(s string) string   { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 func literal(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
@@ -30,7 +37,13 @@ func text(p *string) string {
 }
 
 // columnType maps a Postgres type OID and modifier to an engine type.
-func columnType(oid uint32, mod int32) (value.Type, error) {
+//
+// Types that are only stored and compared for equality arrive as text. Dates and
+// lower case UUIDs even sort correctly that way.
+func (u upstream) columnType(oid uint32, mod int32) (value.Type, error) {
+	if u.enums[oid] {
+		return value.TextType, nil
+	}
 	switch oid {
 	case 16:
 		return value.BoolType, nil
@@ -38,9 +51,9 @@ func columnType(oid uint32, mod int32) (value.Type, error) {
 		return value.Int4, nil
 	case 20:
 		return value.Int8, nil
-	case 25, 1043:
+	case 25, 1043, 1042, 114, 3802, 1082, 2950: // text, varchar, char, json, jsonb, date, uuid
 		return value.TextType, nil
-	case 1184:
+	case 1184, 1114: // a timestamp without time zone is read as UTC
 		return value.TimeType, nil
 	case 1700:
 		if mod < 4 {
@@ -53,42 +66,42 @@ func columnType(oid uint32, mod int32) (value.Type, error) {
 		}
 		return value.Type{Kind: value.Numeric, Mod: scale, Prec: int((mod - 4) >> 16)}, nil
 	}
-	return value.Type{}, fmt.Errorf("unsupported column type (OID %d): use int2, int4, int8, numeric(p,s), text, varchar, bool or timestamptz", oid)
+	return value.Type{}, fmt.Errorf("unsupported column type (OID %d): leave the column out with a column list, like CREATE PUBLICATION p FOR TABLE t (id, name)", oid)
 }
 
 // describe also records which columns upstream declares NOT NULL.
 func (f *follower) describe(c *conn) ([]table, error) {
-	tables, required, err := describe(c, f.c.Publication)
-	f.required = required
+	tables, up, err := describe(c, f.c.Publication)
+	f.up = up
 	return tables, err
 }
 
 // describe reads the tables of a publication and rejects what cannot be followed.
-func describe(c *conn, publication string) ([]table, map[column]bool, error) {
+func describe(c *conn, publication string) (out []table, up upstream, err error) {
+	up = upstream{map[column]bool{}, map[column]bool{}, map[uint32]bool{}}
 	pub, err := c.query("SELECT pubinsert AND pubupdate AND pubdelete AND pubtruncate FROM pg_publication WHERE pubname = " + literal(publication))
 	if err != nil {
-		return nil, nil, err
+		return nil, up, err
 	}
 	if len(pub) == 0 {
-		return nil, nil, fmt.Errorf("publication %q does not exist", publication)
+		return nil, up, fmt.Errorf("publication %q does not exist", publication)
 	}
 	if text(pub[0][0]) != "t" {
-		return nil, nil, fmt.Errorf("publication %q must publish insert, update, delete and truncate", publication)
+		return nil, up, fmt.Errorf("publication %q must publish insert, update, delete and truncate", publication)
 	}
 	cols, err := c.query(`SELECT p.schemaname, p.tablename, r.relkind, r.relreplident, a.attname, a.atttypid, a.atttypmod,
-		coalesce(array_position(i.indkey::int2[], a.attnum)::text, ''), coalesce(p.rowfilter, ''), a.attnotnull
+		coalesce(array_position(i.indkey::int2[], a.attnum)::text, ''), coalesce(p.rowfilter, ''), a.attnotnull, y.typtype
 		FROM pg_publication_tables p
 		JOIN pg_namespace n ON n.nspname = p.schemaname
 		JOIN pg_class r ON r.relnamespace = n.oid AND r.relname = p.tablename
 		JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
 			AND a.attgenerated = '' AND a.attname = ANY(p.attnames)
+		JOIN pg_type y ON y.oid = a.atttypid
 		LEFT JOIN pg_index i ON i.indrelid = r.oid AND i.indisprimary AND i.indimmediate
 		WHERE p.pubname = ` + literal(publication) + ` ORDER BY p.schemaname, p.tablename, a.attnum`)
 	if err != nil {
-		return nil, nil, err
+		return nil, up, err
 	}
-	var out []table
-	required := map[column]bool{}
 	var keys []map[int]string // position in the primary key to column name
 	last := ""
 	for _, r := range cols {
@@ -97,10 +110,10 @@ func describe(c *conn, publication string) ([]table, map[column]bool, error) {
 		if full != last {
 			last = full
 			if slices.ContainsFunc(out, func(t table) bool { return t.stmt.Name == name }) {
-				return nil, nil, fmt.Errorf("publication has two tables named %q in different schemas", name)
+				return nil, up, fmt.Errorf("publication has two tables named %q in different schemas", name)
 			}
 			if id := text(r[3]); id != "d" && id != "f" {
-				return nil, nil, fmt.Errorf("table %s: replica identity must be DEFAULT or FULL", full)
+				return nil, up, fmt.Errorf("table %s: replica identity must be DEFAULT or FULL", full)
 			}
 			from := full
 			if text(r[2]) == "r" {
@@ -115,19 +128,23 @@ func describe(c *conn, publication string) ([]table, map[column]bool, error) {
 		t := &out[len(out)-1]
 		oid, _ := strconv.ParseUint(text(r[5]), 10, 32)
 		mod, _ := strconv.ParseInt(text(r[6]), 10, 32)
-		typ, err := columnType(uint32(oid), int32(mod))
+		if text(r[10]) == "e" {
+			up.enums[uint32(oid)] = true
+		}
+		typ, err := up.columnType(uint32(oid), int32(mod))
 		if err != nil {
-			return nil, nil, fmt.Errorf("table %s, column %q: %w", full, col, err)
+			return nil, up, fmt.Errorf("table %s, column %q: %w", full, col, err)
 		}
 		t.stmt.Columns = append(t.stmt.Columns, sql.ColumnDef{Name: col, Type: typ})
-		required[column{name, col}] = text(r[9]) == "t"
+		up.required[column{name, col}] = text(r[9]) == "t"
+		up.padded[column{name, col}] = oid == 1042
 		if at := text(r[7]); at != "" {
 			n, _ := strconv.Atoi(at)
 			keys[len(keys)-1][n] = col
 		}
 	}
 	if len(out) == 0 {
-		return nil, nil, fmt.Errorf("publication %q publishes no tables", publication)
+		return nil, up, fmt.Errorf("publication %q publishes no tables", publication)
 	}
 	for i := range out {
 		positions := make([]int, 0, len(keys[i]))
@@ -139,10 +156,10 @@ func describe(c *conn, publication string) ([]table, map[column]bool, error) {
 			out[i].stmt.Key = append(out[i].stmt.Key, keys[i][p])
 		}
 		if len(positions) == 0 {
-			return nil, nil, fmt.Errorf("table %q has no non-deferrable primary key (or the publication's column list leaves it out)", out[i].stmt.Name)
+			return nil, up, fmt.Errorf("table %q has no non-deferrable primary key (or the publication's column list leaves it out)", out[i].stmt.Name)
 		}
 	}
-	return out, required, nil
+	return out, up, nil
 }
 
 // matches reports whether an engine table still has the shape Postgres has.
