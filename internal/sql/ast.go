@@ -95,6 +95,17 @@ type (
 		Conflict  *Conflict
 		Returning []SelectItem
 	}
+	AlterTable struct {
+		Table    string
+		IfExists bool
+		Actions  []AlterAction
+	}
+	// AlterAction adds the one column of Add, with its constraints, or drops a column.
+	AlterAction struct {
+		Add      *CreateTable
+		Drop     string
+		IfExists bool // or IF NOT EXISTS
+	}
 	// Conflict is ON CONFLICT. Without Set the new row is skipped.
 	Conflict struct {
 		Columns []string
@@ -130,6 +141,7 @@ type (
 )
 
 func (*CreateTable) statement() {}
+func (*AlterTable) statement()  {}
 func (*CreateView) statement()  {}
 func (*Drop) statement()        {}
 func (*Insert) statement()      {}

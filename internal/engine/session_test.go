@@ -65,3 +65,27 @@ func TestParamTypes(t *testing.T) {
 		t.Error("a syntax error must leave the type open")
 	}
 }
+
+func TestAlterReleasesReaders(t *testing.T) {
+	s := open(t)
+	run(t, s, "create table t (id int primary key); insert into t values (1)")
+	run(t, s, "create materialized view v as select * from t")
+	if got := run(t, s, "alter table t add column x int"); !strings.Contains(got, `view "v" reads it`) {
+		t.Fatal(got)
+	}
+	run(t, s, "drop materialized view v")
+	sub, err := s.e.Subscribe("t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-sub.Updates
+	run(t, s, "begin; insert into t values (2); alter table t add column x int default 5; insert into t values (3, 6); commit")
+	if _, open := <-sub.Updates; open || sub.Err == nil {
+		t.Fatal("a subscriber was sent rows of another shape")
+	}
+	run(t, s, "create materialized view v as select * from t")
+	run(t, s, "insert into t values (4)")
+	if got := run(t, s, "select sum(id * x) from v"); got != "53" {
+		t.Fatal(got)
+	}
+}

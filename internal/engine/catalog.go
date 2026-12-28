@@ -218,6 +218,12 @@ func (w *Writer) Drop(s *sql.Drop) error {
 	if err := w.settle(); err != nil {
 		return err
 	}
+	w.cat = w.cat.without(r)
+	return w.wipe(r)
+}
+
+// wipe removes everything stored for a relation, its definition included.
+func (w *Writer) wipe(r *flow.Relation) error {
 	for _, prefix := range []string{
 		flow.TablePrefix(r.ID), flow.ViewPrefix(r.ID), flow.StatePrefix(r.ID), flow.ErrPrefix(r.ID), catalogKey(r.ID),
 	} {
@@ -228,6 +234,5 @@ func (w *Writer) Drop(s *sql.Drop) error {
 			w.tx.Delete(e.Key)
 		}
 	}
-	w.cat = w.cat.without(r)
 	return nil
 }

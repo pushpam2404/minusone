@@ -76,9 +76,10 @@ func summary(r sim.Report) {
 %8d power cuts, %d kills, %d failed fsyncs; %d of them in the middle of a commit
 %8d upstream transactions delivered again after a reconnect
 %8d write conflicts refused
+%8d statements refused for breaking a constraint, %d columns added or dropped
 %8d flushes and %d merges
 %8d bit flips: %d caught by a checksum, %d in the last log record (looks like a torn write, drops that commit), %d with no effect
 %8d tables and views compared with a full recompute
-`, r.Commits, r.Statements, r.PowerCuts, r.Kills, r.FsyncErrors, r.TornInFlight, r.Redelivered, r.Conflicts,
+`, r.Commits, r.Statements, r.PowerCuts, r.Kills, r.FsyncErrors, r.TornInFlight, r.Redelivered, r.Conflicts, r.Refused, r.Alters,
 		r.Flushes, r.Compactions, r.BitFlips, r.BitFlipsHit, r.BitFlipsLost, r.BitFlips-r.BitFlipsHit-r.BitFlipsLost, r.ViewChecks)
 }

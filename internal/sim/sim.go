@@ -32,6 +32,7 @@ type Report struct {
 	TornInFlight          int // crashes that hit a commit half way
 	Redelivered           int // upstream transactions sent twice
 	Conflicts             int
+	Refused, Alters       int // statements that break a constraint, columns added or dropped
 	ViewChecks, RowsRead  int
 	Flushes, Compactions  int
 	BitFlips, BitFlipsHit int // flips, and those that a checksum caught
@@ -49,6 +50,8 @@ func (r *Report) Add(o Report) {
 	r.TornInFlight += o.TornInFlight
 	r.Redelivered += o.Redelivered
 	r.Conflicts += o.Conflicts
+	r.Refused += o.Refused
+	r.Alters += o.Alters
 	r.ViewChecks += o.ViewChecks
 	r.RowsRead += o.RowsRead
 	r.Flushes += o.Flushes
@@ -62,12 +65,17 @@ func (r *Report) Add(o Report) {
 // model is what the database must contain, kept in plain maps.
 type model struct {
 	tables   map[string]map[int]value.Row
+	shapes   map[string]shape // of the family
 	views    map[string]string
 	position uint64
 }
 
+func newModel() model {
+	return model{tables: map[string]map[int]value.Row{}, shapes: map[string]shape{}, views: map[string]string{}}
+}
+
 func (m model) clone() model {
-	c := model{tables: map[string]map[int]value.Row{}, views: maps.Clone(m.views), position: m.position}
+	c := model{tables: map[string]map[int]value.Row{}, shapes: maps.Clone(m.shapes), views: maps.Clone(m.views), position: m.position}
 	for name, rows := range m.tables {
 		c.tables[name] = maps.Clone(rows)
 	}
@@ -108,7 +116,7 @@ func Run(cfg Config) (rep Report, err error) {
 		r.disk.Trace = func(op string) { cfg.Log("io", op) }
 	}
 	r.gen.Risky = rng.IntN(3) == 0
-	r.acked = model{tables: map[string]map[int]value.Row{}, views: map[string]string{}}
+	r.acked = newModel()
 	defer func() {
 		rep = r.rep
 		rep.Ops = r.disk.Ops()
@@ -191,6 +199,16 @@ func (r *run) schema() error {
 			return err
 		}
 	}
+	for _, name := range familyTables {
+		if r.acked.tables[name] != nil {
+			continue
+		}
+		next := r.acked.clone()
+		next.tables[name], next.shapes[name] = map[int]value.Row{}, familyShapes[name]
+		if err := r.commit(next, func() error { return r.exec(familySchema[name]) }); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -231,7 +249,7 @@ func (r *run) recovered() error {
 }
 
 func (r *run) read() (model, error) {
-	m := model{tables: map[string]map[int]value.Row{}, views: map[string]string{}}
+	m := newModel()
 	var err error
 	if m.position, err = r.e.Position(upstream); err != nil {
 		return m, err
@@ -250,6 +268,9 @@ func (r *run) read() (model, error) {
 			rows[int(c.Row[0].I)] = c.Row
 		}
 		m.tables[rel.Name] = rows
+		if slices.Contains(familyTables, rel.Name) {
+			m.shapes[rel.Name] = shapeOf(rel)
+		}
 	}
 	return m, nil
 }
@@ -258,7 +279,7 @@ func (m model) describe() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "position %d", m.position)
 	for _, name := range slices.Sorted(maps.Keys(m.tables)) {
-		fmt.Fprintf(&sb, "; %s:", name)
+		fmt.Fprintf(&sb, "; %s%s:", name, m.shapes[name].describe())
 		for _, id := range slices.Sorted(maps.Keys(m.tables[name])) {
 			fmt.Fprintf(&sb, " %x", value.Key(m.tables[name][id]))
 		}
@@ -283,7 +304,21 @@ func (r *run) commit(next model, fn func() error) error {
 	if next.describe() != r.acked.describe() {
 		r.before = r.acked
 	}
+	altered := map[string]bool{}
+	for name, s := range next.shapes {
+		altered[name] = r.acked.shapes[name].fields != nil && s.describe() != r.acked.shapes[name].describe()
+		if altered[name] {
+			r.rep.Alters++
+		}
+	}
 	r.acked = next
+	// An altered table lets go of its subscribers.
+	r.subs = slices.DeleteFunc(r.subs, func(w *watcher) bool { return w.sub.Err != nil })
+	for _, w := range r.subs {
+		if altered[w.sub.Relation.Name] {
+			return fmt.Errorf("a subscription to %s outlived its columns", w.sub.Relation.Name)
+		}
+	}
 	return nil
 }
 

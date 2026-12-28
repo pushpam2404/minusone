@@ -10,10 +10,12 @@ import (
 	"github.com/pushpam2404/minusone/internal/value"
 )
 
-// constrain resolves the names in a table's constraints. r has its columns and
-// primary key already.
+// constrain resolves the names in the constraints of s, whose columns are the last
+// ones of r. r has its columns and primary key already.
 func (w *Writer) constrain(r *flow.Relation, s *sql.CreateTable) error {
+	first := len(r.Columns) - len(s.Columns)
 	for i, c := range s.Columns {
+		i += first
 		r.Columns[i].Default = c.Default
 		if c.Default == "" {
 			continue
@@ -29,7 +31,7 @@ func (w *Writer) constrain(r *flow.Relation, s *sql.CreateTable) error {
 		}
 		r.Indexes = append(r.Indexes, flow.Index{Columns: at, Unique: true})
 	}
-	r.Checks = s.Checks
+	r.Checks = append(r.Checks, s.Checks...)
 	if err := prepareChecks(r); err != nil {
 		return err
 	}
@@ -101,6 +103,7 @@ func (w *Writer) reference(r *flow.Relation, f sql.Reference) error {
 func scopeOf(r *flow.Relation) flow.Scope { return flow.Scope{Name: r.Name, Columns: r.Columns} }
 
 func prepareChecks(r *flow.Relation) error {
+	r.Conditions = nil
 	for _, text := range r.Checks {
 		x, err := sql.ParseExpr(text)
 		if err != nil {
@@ -230,7 +233,8 @@ func (c *catalog) referenced(r *flow.Relation) bool {
 }
 
 // enforce checks the foreign keys of everything the statement touched. Following
-// ON DELETE can touch more rows, which join the list.
+// ON DELETE can touch more rows, which join the list. The keys are taken in the
+// order they were made, as in Postgres: it matters when one row refers twice.
 func (w *Writer) enforce(deletes bool) error {
 	for len(w.removed) > 0 {
 		t := w.removed[0]

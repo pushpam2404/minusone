@@ -2,6 +2,7 @@ package engine
 
 import (
 	"github.com/pushpam2404/minusone/internal/flow"
+	"github.com/pushpam2404/minusone/internal/sql"
 )
 
 // Update is the net change one commit made to a relation.
@@ -13,9 +14,10 @@ type Update struct {
 // Subscription receives every change to one table or view.
 type Subscription struct {
 	Relation *flow.Relation
-	// Updates starts with the whole relation as inserts. It is closed when the
-	// reader falls too far behind.
+	// Updates starts with the whole relation as inserts. When the engine ends the
+	// subscription it sets Err and closes Updates.
 	Updates chan Update
+	Err     error
 	e       *Engine
 }
 
@@ -61,6 +63,10 @@ func (e *Engine) publish(commit uint64, w *Writer) {
 	e.subsMu.Lock()
 	defer e.subsMu.Unlock()
 	for s := range e.subs {
+		if now := w.cat.byID[s.Relation.ID]; now != nil && now != s.Relation {
+			e.end(s, "55000", "subscription ended: the table was altered")
+			continue
+		}
 		rows := w.tables[s.Relation.ID]
 		if s.Relation.IsView() {
 			rows = w.views[s.Relation.ID].Rows
@@ -71,8 +77,14 @@ func (e *Engine) publish(commit uint64, w *Writer) {
 		select {
 		case s.Updates <- Update{commit, rows}:
 		default:
-			delete(e.subs, s)
-			close(s.Updates)
+			e.end(s, "53400", "subscription dropped: the client fell too far behind")
 		}
 	}
+}
+
+// end is called with subsMu held.
+func (e *Engine) end(s *Subscription, code, why string) {
+	s.Err = sql.Errorf(code, "%s", why)
+	delete(e.subs, s)
+	close(s.Updates)
 }

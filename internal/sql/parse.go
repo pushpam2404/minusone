@@ -234,6 +234,8 @@ func (p *parser) statement() Statement {
 		return p.query()
 	case p.word("create", "table"):
 		return p.createTable()
+	case p.word("alter", "table"):
+		return p.alterTable()
 	case p.word("create", "materialized", "view") || p.word("create", "view"):
 		v := &CreateView{Name: p.relation()}
 		p.need("as")

@@ -109,9 +109,21 @@ func (r *run) dml(m model) string {
 	return fmt.Sprintf("update %s set %s = %s + 1 where %s = %d", name, c, c, c, x)
 }
 
+// change writes a random statement, the model after it, and the start of the
+// error code if it must be refused.
+func (r *run) change(m model) (text string, next model, refused string) {
+	if r.chance(3) {
+		return r.relative(m)
+	}
+	next = m.clone()
+	return r.dml(next), next, ""
+}
+
 func (r *run) statement() error {
-	next := r.acked.clone()
-	text := r.dml(next)
+	text, next, refused := r.change(r.acked)
+	if refused != "" {
+		return r.refusal(text, r.exec(text), refused)
+	}
 	return r.commit(next, func() error { return r.exec(text) })
 }
 
@@ -129,9 +141,18 @@ func (r *run) transaction() error {
 	}
 	next := r.acked.clone()
 	for range 1 + r.rng.IntN(4) {
-		if err := script(r.dml(next)); err != nil {
+		text, after, refused := r.change(next)
+		err := script(text)
+		if refused != "" {
+			if err := r.refusal(text, err, refused); err != nil {
+				return err
+			}
+			return script("rollback")
+		}
+		if err != nil {
 			return err
 		}
+		next = after
 	}
 	if r.chance(4) {
 		return script("rollback")
@@ -143,16 +164,19 @@ func (r *run) transaction() error {
 	if err := r.statement(); err != nil {
 		return err
 	}
-	if r.acked.describe() == old { // it touched nothing, so there is no conflict
-		return r.commit(next, func() error { return script("commit") })
+	changed := r.acked.describe() != old
+	var err error
+	if changed {
+		err = script("commit")
+	} else { // it may still have written what was there
+		err = r.commit(next, func() error { return script("commit") })
 	}
-	err := script("commit")
 	var e *sql.Error
 	if errors.As(err, &e) && e.Code == sql.CodeSerialization {
 		r.rep.Conflicts++
 		return nil
 	}
-	if err == nil && next.describe() != old {
+	if changed && err == nil && next.describe() != old {
 		return errors.New("two conflicting transactions both committed")
 	}
 	return err
@@ -162,6 +186,7 @@ func (r *run) transaction() error {
 func (r *run) batch() error {
 	next := r.acked.clone()
 	var fns []func(*engine.Writer) error
+	refusals := map[int]string{}
 	add := func(text string) {
 		r.rep.Statements++
 		r.log("sql", "[batch] %s", text)
@@ -171,20 +196,26 @@ func (r *run) batch() error {
 		}
 		fns = append(fns, func(w *engine.Writer) error { _, err := w.Exec(stmts[0]); return err })
 	}
-	for range 1 + r.rng.IntN(3) {
-		add(r.dml(next))
+	random := func() {
+		var text, refused string
+		if text, next, refused = r.change(next); refused != "" {
+			refusals[len(fns)] = refused
+		}
+		add(text)
 	}
-	bad := len(fns)
+	for range 1 + r.rng.IntN(3) {
+		random()
+	}
+	refusals[len(fns)] = sql.CodeUnique
 	row := r.gen.Row(1000)
 	add("insert into t0 values " + ValuesList(row) + ", " + ValuesList(row))
-	add(r.dml(next))
+	random()
 	return r.commit(next, func() error {
 		for i, err := range r.e.WriteBatch(fns) {
-			if i == bad {
-				if err == nil {
-					return errors.New("a duplicate key was accepted")
-				}
-			} else if err != nil {
+			if refusals[i] != "" {
+				err = r.refusal(fmt.Sprintf("statement %d of the batch", i+1), err, refusals[i])
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -261,7 +292,12 @@ func (r *run) createView() error {
 	if len(r.acked.views) >= maxViews {
 		return r.dropView()
 	}
-	name, q := r.gen.View()
+	var name, q string
+	if r.chance(4) {
+		name, q = r.familyView()
+	} else {
+		name, q = r.gen.View()
+	}
 	next := r.acked.clone()
 	next.views[name] = q
 	return r.commit(next, func() error { return r.exec("create materialized view " + name + " as " + q) })

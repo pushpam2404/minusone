@@ -43,7 +43,7 @@ func (c *conn) subscribe(name string) error {
 		select {
 		case u, ok := <-sub.Updates:
 			if !ok {
-				return sql.Errorf("53400", "subscription dropped: the client fell too far behind")
+				return sub.Err
 			}
 			for _, change := range u.Rows {
 				line := strconv.AppendUint(nil, u.Commit, 10)

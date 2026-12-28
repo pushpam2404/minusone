@@ -98,7 +98,7 @@ func (s *Session) exec(stmt sql.Statement) (*Result, error) {
 	return r, err
 }
 
-// Exec runs INSERT, UPDATE, DELETE, CREATE or DROP.
+// Exec runs INSERT, UPDATE, DELETE, CREATE, ALTER or DROP.
 func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 	switch stmt := stmt.(type) {
 	case *sql.Insert:
@@ -109,6 +109,8 @@ func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 		return w.dml(true, func() (*Result, error) { return w.delete(stmt) })
 	case *sql.CreateTable:
 		return &Result{Tag: "CREATE TABLE"}, w.CreateTable(stmt, "")
+	case *sql.AlterTable:
+		return w.dml(false, func() (*Result, error) { return w.alter(stmt) })
 	case *sql.CreateView:
 		return &Result{Tag: "CREATE MATERIALIZED VIEW"}, w.CreateView(stmt.Name, stmt.Text, stmt.Query)
 	case *sql.Drop:

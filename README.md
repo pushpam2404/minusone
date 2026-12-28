@@ -6,7 +6,7 @@ A database where the views are never stale. You write a SQL view once, and from 
 
 The name is the idea. Inside the engine a change is a row with a weight: an insert is `+1`, a delete is the same row with `-1`, an update is one of each. Joins, groups and top-k lists take weighted rows in and pass weighted rows on, so the work depends on the size of the change and not on the size of the table.
 
-It can follow a real Postgres database and keep views over it, and you query it with `psql` or a normal Postgres driver. It is about 17,500 lines of Go, plus tests, with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
+It can follow a real Postgres database and keep views over it, and you query it with `psql` or a normal Postgres driver. It is about 18,000 lines of Go, plus tests, with no dependencies: the SQL parser, the planner, the storage engine, both sides of the Postgres protocol and the crash simulator are all in this repo.
 
 ```sql
 create table city   (id int primary key, name text not null);
@@ -76,17 +76,17 @@ That is the part I spent the most effort on. `minusone sim` runs the whole datab
 One number, the seed, decides everything in a run, so a failure can be replayed exactly:
 
 ```sh
-go run ./cmd/minusone sim -runs 1500       # 13 to 30 seconds on an M4 laptop
-go run ./cmd/minusone sim -seed 8          # one run, with every statement and disk operation printed
+go run ./cmd/minusone sim -runs 1500       # 10 to 30 seconds on an M4 laptop
+go run ./cmd/minusone sim -seed 22         # one run, with every statement and disk operation printed
 ```
 
-1,500 seeds are about 137,000 commits, 10,500 power cuts and 152,000 comparisons.
+1,500 seeds are about 128,000 commits, 9,700 power cuts and 192,000 comparisons. Two of the tables are full of constraints, and columns are added to them and dropped as the run goes on. A plain model of the rules predicts which statements must be refused, about 38,000 of them, and the database has to agree every time.
 
-To check that the simulator would notice a broken database, I broke it on purpose in nine ways, such as skipping an fsync, swapping the order inside a join, or saving the upstream position separately from the data. It caught all nine within the first 10 seeds.
+To check that the simulator would notice a broken database, I broke it on purpose in fifteen ways, such as skipping an fsync, swapping the order inside a join, saving the upstream position separately from the data, or leaving an old index entry behind. It caught fourteen within the first 10 seeds and the last one at seed 155.
 
 ### What it found
 
-- **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 8 fails.
+- **A rename that overtook its files.** The manifest lists the files that make up the database and is replaced by a rename. After a power cut the rename could be on disk while a file it names was not, and the database would not open. The directory is now synced before the rename as well as after it. Take out that one `SyncDir` in `writeManifest` and seed 22 fails.
 
 The simulator covers power cuts. For the real program, `TestKill` covers sudden death of the process: it starts minusone against a real Postgres, kills it with `kill -9` 25 times while Postgres keeps taking writes, and checks that the view ends up equal to the same query run in Postgres.
 
@@ -127,7 +127,7 @@ table changes (+1 / -1) ─────────────────┘
 
 Queries: every join including `FULL` and `NATURAL`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON`, `UNION`, `INTERSECT`, `EXCEPT`, `WITH`, subqueries anywhere (`EXISTS`, `IN`, scalar, correlated), window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value` and the aggregates, with `ROWS`, `RANGE` and `GROUPS` frames), `ORDER BY ... LIMIT`, `FILTER`, `CASE` and the common text, number and date functions. All of it works in a view that stays current, and views can read other views. `now()` works everywhere except in a view, which could not stay right as time passes.
 
-Writes: `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, `ON CONFLICT` and transactions. Tables can have defaults, `CHECK`, `UNIQUE` and foreign keys with `ON DELETE CASCADE` or `SET NULL`, and do not need a primary key.
+Writes: `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, `ON CONFLICT` and transactions. Tables can have defaults, `CHECK`, `UNIQUE` and foreign keys with `ON DELETE CASCADE` or `SET NULL`, and do not need a primary key. `ALTER TABLE` can add a column, with its constraints, and drop one.
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`. Dates, UUIDs, JSON and enums from a Postgres you follow arrive as text.
 
@@ -135,9 +135,10 @@ Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The
 
 ### What it does not do
 
-- **SQL:** no recursive queries, `UPDATE ... FROM`, `ALTER TABLE`, `ON UPDATE CASCADE` or deferred constraints, and no `RIGHT` or `FULL JOIN` inside a correlated subquery. These are errors, never a wrong answer.
+- **SQL:** no recursive queries, `UPDATE ... FROM`, `ON UPDATE CASCADE` or deferred constraints, and no `RIGHT` or `FULL JOIN` inside a correlated subquery. These are errors, never a wrong answer.
 - **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. Constraints get generated names. A foreign key can only point to a primary key, with exactly the same types.
-- **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result.
+- **`ALTER TABLE`:** only `ADD COLUMN` and `DROP COLUMN`. If a view reads the table, you have to drop the view first and create it again.
+- **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result, and `ALTER TABLE` for the whole table.
 - **Writers that overlap:** if someone else commits while your transaction is open, yours fails with 40001 and has to run again. That includes a driver's batch.
 - **Following Postgres:** a table cannot be read until its first copy is done. It needs a primary key, and `float` columns or `numeric` without a scale have to be left out of the publication. One upstream transaction can be 512 MB at most.
 - **One machine:** there is no replication and no failover.

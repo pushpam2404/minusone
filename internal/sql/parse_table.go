@@ -100,6 +100,38 @@ func (p *parser) reference(t *CreateTable, columns []string) {
 	t.References = append(t.References, r)
 }
 
+func (p *parser) alterTable() Statement {
+	s := &AlterTable{IfExists: p.word("if", "exists")}
+	p.word("only")
+	s.Table = p.relation()
+	s.Actions = list(p, func() AlterAction { return p.alterAction(s.Table) })
+	return s
+}
+
+func (p *parser) alterAction(table string) AlterAction {
+	add := p.word("add")
+	if !add && !p.word("drop") {
+		p.unsupported("ALTER TABLE other than ADD COLUMN and DROP COLUMN")
+	}
+	for _, w := range []string{"constraint", "primary", "unique", "check", "foreign"} {
+		if p.is(tWord, w) {
+			p.unsupported("adding or dropping a constraint without its column")
+		}
+	}
+	p.word("column")
+	if add {
+		a := AlterAction{IfExists: p.word("if", "not", "exists"), Add: &CreateTable{Name: table}}
+		p.columnDef(a.Add)
+		return a
+	}
+	a := AlterAction{IfExists: p.word("if", "exists"), Drop: p.name()}
+	if p.is(tWord, "cascade") {
+		p.unsupported("DROP COLUMN ... CASCADE")
+	}
+	p.word("restrict")
+	return a
+}
+
 func (p *parser) insert() Statement {
 	s := &Insert{Table: p.relation()}
 	if p.is(tOp, "(") && !p.startsQuery(p.i+1) {

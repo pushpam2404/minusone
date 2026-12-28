@@ -1,0 +1,159 @@
+package engine
+
+import (
+	"slices"
+
+	"github.com/pushpam2404/minusone/internal/flow"
+	"github.com/pushpam2404/minusone/internal/sql"
+	"github.com/pushpam2404/minusone/internal/value"
+)
+
+// alter runs ALTER TABLE.
+//
+// shortcut: a table that a view reads is refused, because the view's memory holds
+// rows of the old shape. Rebuild the views here once dropping them is a burden.
+func (w *Writer) alter(s *sql.AlterTable) (*Result, error) {
+	done := &Result{Tag: "ALTER TABLE"}
+	if s.IfExists && w.cat.lookup(s.Table) == nil {
+		return done, nil
+	}
+	r, err := w.cat.target(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range w.cat.views {
+		if slices.Contains(v.Plan.Reads, r.ID) {
+			return nil, sql.Errorf(sql.CodeDependent, "cannot alter %q because view %q reads it: drop the view and create it again afterwards", r.Name, v.Name)
+		}
+	}
+	if err := w.settle(); err != nil {
+		return nil, err
+	}
+	for _, a := range s.Actions {
+		if a.Add != nil {
+			r, err = w.addColumn(r, a)
+		} else {
+			r, err = w.dropColumn(r, a)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return done, nil
+}
+
+func (w *Writer) addColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation, error) {
+	c := a.Add.Columns[0]
+	if _, err := column(r, c.Name); err == nil {
+		if a.IfExists {
+			return r, nil
+		}
+		return nil, sql.Errorf("42701", "column %q of relation %q already exists", c.Name, r.Name)
+	}
+	next := *r
+	next.Columns = append(slices.Clone(r.Columns), flow.Column{Name: c.Name, Type: c.Type, NotNull: c.NotNull || a.Add.Key != nil})
+	next.Indexes, next.Checks, next.References = slices.Clone(r.Indexes), slices.Clone(r.Checks), slices.Clone(r.References)
+	if a.Add.Key != nil {
+		if len(r.Key) > 0 {
+			return nil, sql.Errorf("42P16", "multiple primary keys for table %q", r.Name)
+		}
+		next.Key = []int{len(r.Columns)}
+	}
+	if err := w.constrain(&next, a.Add); err != nil {
+		return nil, err
+	}
+	v, err := defaultValue(next.Columns[len(r.Columns)])
+	if err != nil {
+		return nil, err
+	}
+	return &next, w.rewrite(r, &next, func(row value.Row) value.Row { return append(slices.Clone(row), v) })
+}
+
+// dropColumn also drops the constraints that involve the column, as Postgres does.
+func (w *Writer) dropColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation, error) {
+	at, err := column(r, a.Drop)
+	if err != nil {
+		if a.IfExists {
+			return r, nil
+		}
+		return nil, err
+	}
+	if len(r.Columns) == 1 {
+		return nil, sql.Errorf(sql.CodeUnsupported, "a table without columns is not supported")
+	}
+	without := func(columns []int) []int {
+		out := make([]int, len(columns))
+		for i, c := range columns {
+			if out[i] = c; c > at {
+				out[i]--
+			}
+		}
+		return out
+	}
+	next := *r
+	next.Columns = slices.Delete(slices.Clone(r.Columns), at, at+1)
+	next.Indexes, next.Checks, next.References = nil, nil, nil
+	moved := map[int]int{} // indexes that stay
+	for i, index := range r.Indexes {
+		if !slices.Contains(index.Columns, at) {
+			moved[i] = len(next.Indexes)
+			next.Indexes = append(next.Indexes, flow.Index{Columns: without(index.Columns), Unique: index.Unique})
+		}
+	}
+	for _, f := range r.References {
+		if !slices.Contains(f.Columns, at) {
+			f.Columns, f.Index = without(f.Columns), moved[f.Index]
+			next.References = append(next.References, f)
+		}
+	}
+	for _, text := range r.Checks {
+		x, err := sql.ParseExpr(text)
+		if err != nil {
+			return nil, err
+		}
+		// It was valid before, so what fails now is the missing column.
+		if _, err := flow.Condition(x, scopeOf(&next)); err == nil {
+			next.Checks = append(next.Checks, text)
+		}
+	}
+	if err := prepareChecks(&next); err != nil {
+		return nil, err
+	}
+	next.Key = without(r.Key)
+	if slices.Contains(r.Key, at) {
+		next.Key = []int{}
+		if w.cat.without(r).with(&next).referenced(r) {
+			return nil, sql.Errorf(sql.CodeDependent, "cannot drop column %q of %q because a foreign key refers to it", a.Drop, r.Name)
+		}
+	}
+	return &next, w.rewrite(r, &next, func(row value.Row) value.Row { return slices.Delete(slices.Clone(row), at, at+1) })
+}
+
+// rewrite replaces r by next, which keeps its id, and stores every row again.
+//
+// shortcut: the whole table is one transaction and must fit in RAM, keep a
+// version with each row and convert when reading once it does not.
+func (w *Writer) rewrite(r, next *flow.Relation, convert func(value.Row) value.Row) error {
+	d, err := (&flow.Source{Rel: r.ID, Counted: r.Counted()}).Step(&flow.Ctx{Tx: w.tx, Init: true})
+	if err != nil {
+		return err
+	}
+	if err := w.wipe(r); err != nil {
+		return err
+	}
+	w.cat = w.cat.without(r)
+	if err := w.register(next); err != nil {
+		return err
+	}
+	w.added = nil // an earlier action of this statement noted the old shape
+	for _, c := range d.Rows {
+		row := convert(c.Row)
+		for range c.N {
+			if err := w.Insert(next, row); err != nil {
+				return err
+			}
+		}
+	}
+	delete(w.base, r.ID) // no view reads the table, and its subscribers are let go
+	return nil
+}
