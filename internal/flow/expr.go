@@ -75,12 +75,17 @@ func (b *binder) column(c *sql.Column) (Expr, error) {
 	return columnExpr(found, b.cols[found]), nil
 }
 
+// constant spells out the type wherever the digits alone do not give it away:
+// expressions with equal texts are treated as the same expression.
 func constant(v value.Value, t value.Type) Expr {
-	text := "null"
+	text := "null::" + t.String()
 	if !v.IsNull() {
 		text = value.Format(v, t)
 		if t.Kind == value.Text || t.Kind == value.Time {
 			text = "'" + strings.ReplaceAll(text, "'", "''") + "'"
+		}
+		if t == value.Int8 || t == value.Decimal(0) {
+			text += "::" + t.String()
 		}
 	}
 	return Expr{Type: t, Text: text, Eval: func(value.Row) (value.Value, error) { return v, nil }}
@@ -306,6 +311,10 @@ func cast(e Expr, t value.Type) (Expr, error) {
 	}
 	text := e.Text + "::" + t.String()
 	switch {
+	case t.Kind == value.Bool && from == value.Int4:
+		return strict(t, text, func(v []value.Value) (value.Value, error) {
+			return value.OfBool(v[0].I != 0), nil
+		}, e), nil
 	case t.Kind == value.Text:
 		return strict(t, text, func(v []value.Value) (value.Value, error) {
 			if from.Kind == value.Bool {
@@ -391,6 +400,9 @@ func (b *binder) binary(x *sql.Binary) (Expr, error) {
 	case "+", "-", "*", "/", "%":
 		return arithmetic(x.Op, es[0], es[1])
 	case "||":
+		if es[0].Type.Kind != value.Text && es[1].Type.Kind != value.Text {
+			return Expr{}, sql.Errorf(sql.CodeNoFunction, "operator does not exist: %s || %s", es[0].Type, es[1].Type)
+		}
 		for i, e := range es {
 			if es[i], err = cast(e, value.TextType); err != nil {
 				return Expr{}, err
@@ -714,6 +726,9 @@ func (b *binder) aggregate(x *sql.Call) (Expr, error) {
 		a.Arg = arg
 		switch x.Name {
 		case "min", "max":
+			if arg.Type.Kind == value.Bool {
+				return arg, errAt(x.Pos, sql.CodeNoFunction, "%s(%s) does not exist", x.Name, arg.Type)
+			}
 			a.Out = arg.Type
 		case "sum", "avg":
 			if !numeric(arg) {
@@ -733,6 +748,9 @@ func (b *binder) aggregate(x *sql.Call) (Expr, error) {
 		}
 	}
 	i, ok := b.args[a.text()]
+	if !ok && len(*b.aggs) == maxAggs {
+		return Expr{}, errAt(x.Pos, "54011", "a query can have at most %d aggregates", maxAggs)
+	}
 	if !ok {
 		i = len(*b.aggs)
 		b.args[a.text()] = i

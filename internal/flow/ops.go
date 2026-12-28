@@ -205,6 +205,10 @@ func (o *Distinct) Step(ctx *Ctx) (Delta, error) {
 }
 func (o *Distinct) Describe() (string, []Node) { return "Distinct", []Node{o.In} }
 
+// maxAggs is how many aggregates fit in the one byte that tells their state
+// apart. Part 0 holds the group itself.
+const maxAggs = 255
+
 // Agg is one aggregate call.
 type Agg struct {
 	Fn       string // count, sum, avg, min, max

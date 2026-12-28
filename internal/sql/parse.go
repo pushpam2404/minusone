@@ -395,7 +395,9 @@ func (p *parser) query() *Query {
 	for {
 		switch {
 		case q.Limit == nil && p.word("limit"):
-			q.Limit = p.expression()
+			if !p.word("all") {
+				q.Limit = p.expression()
+			}
 		case q.Offset == nil && p.word("offset"):
 			q.Offset = p.expression()
 		default:
@@ -517,19 +519,31 @@ func (p *parser) enter() {
 
 func (p *parser) leave() { p.depth-- }
 
+const maxChain = 1000
+
+// link counts one more operator in a chain such as a + b + c. Chains parse in
+// a loop but build a tree as deep as they are long, which later code recurses into.
+func (p *parser) link(n *int) {
+	if *n++; *n > maxChain {
+		panic(Errorf("54001", "more than %d operators in a row", maxChain))
+	}
+}
+
 func (p *parser) expression() Expr {
 	p.enter()
 	defer p.leave()
-	x := p.conjunction()
+	x, n := p.conjunction(), 0
 	for p.word("or") {
+		p.link(&n)
 		x = &Binary{"or", x, p.conjunction()}
 	}
 	return x
 }
 
 func (p *parser) conjunction() Expr {
-	x := p.negation()
+	x, n := p.negation(), 0
 	for p.word("and") {
+		p.link(&n)
 		x = &Binary{"and", x, p.negation()}
 	}
 	return x
@@ -552,77 +566,98 @@ func negate(x Expr, not bool) Expr {
 }
 
 func (p *parser) comparison() Expr {
-	x := p.sum()
+	x, n := p.predicate(), 0
+	compared := false
 	for {
-		if t := p.peek(); t.kind == tOp && slices.Contains([]string{"=", "<>", "!=", "<", "<=", ">", ">="}, t.text) {
+		// Comparisons do not chain in Postgres: a < b = c is a syntax error.
+		if t := p.peek(); !compared && t.kind == tOp && slices.Contains([]string{"=", "<>", "!=", "<", "<=", ">", ">="}, t.text) {
 			p.i++
 			if t.text == "!=" {
 				t.text = "<>"
 			}
-			x = &Binary{t.text, x, p.sum()}
+			x = &Binary{t.text, x, p.predicate()}
+			compared = true
 			continue
 		}
-		if p.word("is") {
-			not := p.word("not")
-			switch {
-			case p.word("null"):
-				x = &IsNull{x, not}
-			case p.word("true"):
-				x = negate(&Call{Name: "coalesce", Args: []Expr{x, boolean(false)}}, not)
-			case p.word("false"):
-				x = negate(&Call{Name: "coalesce", Args: []Expr{&Unary{"not", x}, boolean(false)}}, not)
-			default:
-				p.unsupported("IS " + strings.ToUpper(p.peek().text))
-			}
-			continue
-		}
-		not := p.is(tWord, "not") && p.toks[p.i+1].kind == tWord &&
-			slices.Contains([]string{"in", "between", "like", "ilike"}, p.toks[p.i+1].text)
-		if not {
-			p.i++
-		}
-		switch {
-		case p.word("in"):
-			if p.is(tOp, "(") && p.toks[p.i+1].text == "select" {
-				p.unsupported("IN (SELECT ...), use a JOIN")
-			}
-			x = negate(&In{x, parens(p, p.expression)}, not)
-		case p.word("between"):
-			lo := p.sum()
-			p.need("and")
-			x = negate(&Binary{"and", &Binary{">=", x, lo}, &Binary{"<=", x, p.sum()}}, not)
-		case p.word("like"):
-			x = negate(&Like{x, p.sum(), false}, not)
-		case p.word("ilike"):
-			x = negate(&Like{x, p.sum(), true}, not)
-		default:
+		if !p.word("is") {
 			return x
 		}
+		p.link(&n)
+		compared = false
+		not := p.word("not")
+		switch {
+		case p.word("null"):
+			x = &IsNull{x, not}
+		case p.word("true"):
+			x = negate(&Call{Name: "coalesce", Args: []Expr{x, boolean(false)}}, not)
+		case p.word("false"):
+			x = negate(&Call{Name: "coalesce", Args: []Expr{&Unary{"not", x}, boolean(false)}}, not)
+		default:
+			p.unsupported("IS " + strings.ToUpper(p.peek().text))
+		}
 	}
+}
+
+// predicate is IN, BETWEEN or LIKE, which bind tighter than comparisons.
+func (p *parser) predicate() Expr {
+	x := p.concat()
+	not := p.is(tWord, "not") && p.toks[p.i+1].kind == tWord &&
+		slices.Contains([]string{"in", "between", "like", "ilike"}, p.toks[p.i+1].text)
+	if not {
+		p.i++
+	}
+	switch {
+	case p.word("in"):
+		if p.is(tOp, "(") && p.toks[p.i+1].text == "select" {
+			p.unsupported("IN (SELECT ...), use a JOIN")
+		}
+		return negate(&In{x, parens(p, p.expression)}, not)
+	case p.word("between"):
+		lo := p.concat()
+		p.need("and")
+		return negate(&Binary{"and", &Binary{">=", x, lo}, &Binary{"<=", x, p.concat()}}, not)
+	case p.word("like"):
+		return negate(&Like{x, p.concat(), false}, not)
+	case p.word("ilike"):
+		return negate(&Like{x, p.concat(), true}, not)
+	}
+	return x
+}
+
+// concat binds looser than + and -, so 'a' || 1 + 2 is 'a3'.
+func (p *parser) concat() Expr {
+	x, n := p.sum(), 0
+	for p.op("||") {
+		p.link(&n)
+		x = &Binary{"||", x, p.sum()}
+	}
+	return x
 }
 
 func boolean(b bool) Expr { return &Literal{Value: value.OfBool(b), Type: value.BoolType} }
 
 func (p *parser) sum() Expr {
-	x := p.product()
+	x, n := p.product(), 0
 	for {
 		t := p.peek()
-		if t.kind != tOp || t.text != "+" && t.text != "-" && t.text != "||" {
+		if t.kind != tOp || t.text != "+" && t.text != "-" {
 			return x
 		}
 		p.i++
+		p.link(&n)
 		x = &Binary{t.text, x, p.product()}
 	}
 }
 
 func (p *parser) product() Expr {
-	x := p.unary()
+	x, n := p.unary(), 0
 	for {
 		t := p.peek()
 		if t.kind != tOp || t.text != "*" && t.text != "/" && t.text != "%" {
 			return x
 		}
 		p.i++
+		p.link(&n)
 		x = &Binary{t.text, x, p.unary()}
 	}
 }
@@ -631,7 +666,8 @@ func (p *parser) unary() Expr {
 	p.enter()
 	defer p.leave()
 	if p.op("-") {
-		if t := p.peek(); t.kind == tNumber {
+		// As in Postgres, :: binds tighter than the sign.
+		if t := p.peek(); t.kind == tNumber && p.toks[p.i+1].text != "::" {
 			t.text = "-" + t.text
 			p.toks[p.i] = t
 			return p.postfix()
@@ -645,8 +681,9 @@ func (p *parser) unary() Expr {
 }
 
 func (p *parser) postfix() Expr {
-	x := p.primary()
+	x, n := p.primary(), 0
 	for p.op("::") {
+		p.link(&n)
 		x = &Cast{x, p.typeName()}
 	}
 	return x

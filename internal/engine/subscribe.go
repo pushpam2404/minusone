@@ -62,11 +62,11 @@ func (e *Engine) publish(commit uint64, w *Writer) {
 		if s.Relation.IsView() {
 			rows = w.views[s.Relation.ID].Rows
 		}
-		if len(rows) == 0 {
+		if rows = flow.Net(rows); len(rows) == 0 {
 			continue
 		}
 		select {
-		case s.Updates <- Update{commit, flow.Net(rows)}:
+		case s.Updates <- Update{commit, rows}:
 		default:
 			delete(e.subs, s)
 			close(s.Updates)

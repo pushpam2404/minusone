@@ -149,6 +149,19 @@ func passThrough(cols []Column) []Expr {
 	return out
 }
 
+// untyped returns item c of s if it is a bare literal, which a UNION may still
+// give the type of its other branches.
+func untyped(s *sql.Select, c int) *sql.Literal {
+	// A * before it would shift the positions.
+	if slices.ContainsFunc(s.Items, func(it sql.SelectItem) bool { return it.Expr == nil }) {
+		return nil
+	}
+	if lit, ok := s.Items[c].Expr.(*sql.Literal); ok && lit.Untyped {
+		return lit
+	}
+	return nil
+}
+
 func (p *planner) union(plan *Plan, q *sql.Query) error {
 	var parts []*Plan
 	for _, s := range q.Selects {
@@ -170,6 +183,9 @@ func (p *planner) union(plan *Plan, q *sql.Query) error {
 		column := make([]Expr, len(parts))
 		for i := range parts {
 			column[i] = exprs[i][c]
+			if lit := untyped(q.Selects[i], c); lit != nil {
+				column[i] = Expr{lit: lit}
+			}
 		}
 		column, t, err := unify("UNION", column)
 		if err != nil {
