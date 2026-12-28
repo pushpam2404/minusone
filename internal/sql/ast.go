@@ -13,6 +13,8 @@ type Error struct {
 	Code string
 	Msg  string
 	Pos  int // 1-based character offset, 0 when unknown
+	// Missing is the name that was not found. An enclosing query may know it.
+	Missing *Column
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -159,6 +161,7 @@ type FromItem struct {
 	Alias string
 	Left  bool // LEFT JOIN; otherwise inner
 	On    Expr
+	Using []string // instead of On
 }
 
 // Expr is a scalar or aggregate expression.
@@ -175,6 +178,7 @@ type (
 		Value   value.Value
 		Type    value.Type
 		Untyped bool
+		Want    value.Type // set by the planner once it knows what an Untyped one is
 	}
 	Unary struct {
 		Op string // "-" or "not"
@@ -191,8 +195,13 @@ type (
 	In struct {
 		X    Expr
 		List []Expr
+		Sub  *Query // IN (SELECT ...), instead of List
 	}
-	Like struct {
+	// Exists is EXISTS (SELECT ...).
+	Exists struct{ Query *Query }
+	// Scalar is a subquery that stands for one value.
+	Scalar struct{ Query *Query }
+	Like   struct {
 		X, Pattern Expr
 		Fold       bool
 	}
@@ -210,9 +219,23 @@ type (
 		Args     []Expr
 		Star     bool
 		Distinct bool
+		Over     *Window
 		Pos      int
 	}
 )
+
+// Window is what follows OVER.
+type Window struct {
+	Partition []Expr
+	OrderBy   []OrderItem
+	Frame     *Frame // nil is the default frame
+}
+
+// Frame is ROWS BETWEEN From AND To, relative to the current row.
+type Frame struct{ From, To int }
+
+// Unbounded reaches past the end of any partition.
+const Unbounded = 1 << 40
 
 func (*Column) expr()  {}
 func (*Literal) expr() {}
@@ -224,3 +247,65 @@ func (*Like) expr()    {}
 func (*Case) expr()    {}
 func (*Cast) expr()    {}
 func (*Call) expr()    {}
+func (*Exists) expr()  {}
+func (*Scalar) expr()  {}
+
+// Children returns the expressions directly inside x. The queries of subqueries
+// are not looked into.
+func Children(x Expr) []Expr {
+	var out []Expr
+	Rewrite(x, func(c Expr) Expr {
+		out = append(out, c)
+		return c
+	})
+	return out
+}
+
+// Rewrite returns a copy of x with f applied to every expression directly inside.
+func Rewrite(x Expr, f func(Expr) Expr) Expr {
+	each := func(xs []Expr) []Expr {
+		var out []Expr
+		for _, x := range xs {
+			out = append(out, f(x))
+		}
+		return out
+	}
+	switch x := x.(type) {
+	case *Unary:
+		return &Unary{x.Op, f(x.X)}
+	case *Binary:
+		return &Binary{x.Op, f(x.L), f(x.R)}
+	case *IsNull:
+		return &IsNull{f(x.X), x.Not}
+	case *In:
+		return &In{f(x.X), each(x.List), x.Sub}
+	case *Like:
+		return &Like{f(x.X), f(x.Pattern), x.Fold}
+	case *Case:
+		c := &Case{}
+		for _, w := range x.Whens {
+			c.Whens = append(c.Whens, When{f(w.Cond), f(w.Then)})
+		}
+		if x.Else != nil {
+			c.Else = f(x.Else)
+		}
+		return c
+	case *Cast:
+		return &Cast{f(x.X), x.To}
+	case *Call:
+		c := *x
+		c.Args = each(x.Args)
+		if x.Over != nil {
+			w := *x.Over
+			w.Partition = each(w.Partition)
+			w.OrderBy = nil
+			for _, o := range x.Over.OrderBy {
+				o.Expr = f(o.Expr)
+				w.OrderBy = append(w.OrderBy, o)
+			}
+			c.Over = &w
+		}
+		return &c
+	}
+	return x
+}

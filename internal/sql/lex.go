@@ -3,6 +3,7 @@ package sql
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type tokenKind uint8
@@ -53,6 +54,13 @@ func lex(s string) ([]token, error) {
 				return nil, syntax(start, "unterminated comment")
 			}
 			i += end + 4
+		case (c == 'e' || c == 'E') && i+1 < len(s) && s[i+1] == '\'':
+			text, end, err := escaped(s, i+2)
+			if err != nil {
+				return nil, err
+			}
+			i = end
+			out = append(out, token{tString, text, start})
 		case isLetter(c):
 			for i < len(s) && (isLetter(s[i]) || isDigit(s[i])) {
 				i++
@@ -111,4 +119,66 @@ func lex(s string) ([]token, error) {
 		}
 	}
 	return append(out, token{tEOF, "", len(s)}), nil
+}
+
+// escaped reads the rest of an E'...' string and returns where it ends.
+func escaped(s string, i int) (string, int, error) {
+	start := i - 2
+	var sb strings.Builder
+	for i < len(s) {
+		c := s[i]
+		i++
+		if c == '\'' {
+			if i == len(s) || s[i] != '\'' {
+				if !utf8.ValidString(sb.String()) || strings.Contains(sb.String(), "\x00") {
+					return "", 0, syntax(start, "invalid byte sequence in an escape string")
+				}
+				return sb.String(), i, nil
+			}
+			i++
+		}
+		if c != '\\' || i == len(s) {
+			sb.WriteByte(c)
+			continue
+		}
+		c = s[i]
+		i++
+		digits, base := 0, 16
+		switch c {
+		case 'b', 'f', 'n', 'r', 't':
+			sb.WriteByte(map[byte]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}[c])
+			continue
+		case 'x':
+			digits = 2
+		case 'u':
+			digits = 4
+		case 'U':
+			digits = 8
+		default:
+			if c < '0' || c > '7' {
+				sb.WriteByte(c)
+				continue
+			}
+			digits, base = 3, 8
+			i--
+		}
+		end := i
+		for end < len(s) && end < i+digits {
+			if _, err := strconv.ParseUint(s[end:end+1], base, 8); err != nil {
+				break
+			}
+			end++
+		}
+		n, err := strconv.ParseUint(s[i:end], base, 32)
+		if err != nil || digits >= 4 && end != i+digits {
+			return "", 0, syntax(start, "invalid escape in an E'...' string")
+		}
+		if digits >= 4 {
+			sb.WriteRune(rune(n))
+		} else {
+			sb.WriteByte(byte(n))
+		}
+		i = end
+	}
+	return "", 0, syntax(start, "unterminated quoted string")
 }

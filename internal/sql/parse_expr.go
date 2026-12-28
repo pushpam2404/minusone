@@ -1,19 +1,13 @@
 package sql
 
 import (
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/pushpam2404/minusone/internal/value"
 )
-
-func and(a, b Expr) Expr {
-	if a == nil {
-		return b
-	}
-	return &Binary{"and", a, b}
-}
 
 const maxDepth = 200
 
@@ -114,10 +108,10 @@ func (p *parser) predicate() Expr {
 	}
 	switch {
 	case p.word("in"):
-		if p.is(tOp, "(") && p.toks[p.i+1].text == "select" {
-			p.unsupported("IN (SELECT ...), use a JOIN")
+		if p.is(tOp, "(") && p.startsQuery(p.i+1) {
+			return negate(&In{X: x, Sub: p.subquery()}, not)
 		}
-		return negate(&In{x, parens(p, p.expression)}, not)
+		return negate(&In{X: x, List: parens(p, p.expression)}, not)
 	case p.word("between"):
 		lo := p.concat()
 		p.need("and")
@@ -200,9 +194,11 @@ func number(t token) Expr {
 	if !ok {
 		panic(syntax(t.pos, "invalid number %q", t.text))
 	}
-	if !strings.ContainsAny(t.text, ".eE") && n.IsInt64() {
+	// The sign is not part of the number: 2147483648 is a bigint, and so is its
+	// negative.
+	if !strings.ContainsAny(t.text, ".eE") && n.IsInt64() && n.Int64() != math.MinInt64 {
 		typ := value.Int8
-		if n.Int64() == int64(int32(n.Int64())) {
+		if i := n.Int64(); i > math.MinInt32 && i <= math.MaxInt32 {
 			typ = value.Int4
 		}
 		return &Literal{Value: value.OfInt(n.Int64()), Type: typ}
@@ -227,11 +223,13 @@ func (p *parser) primary() Expr {
 		if n <= len(p.params) {
 			lit.Value = p.params[n-1]
 		}
+		p.uses[n] = append(p.uses[n], lit)
 		return lit
 	case tOp:
 		if t.text == "(" {
-			if p.is(tWord, "select") {
-				p.unsupported("a subquery inside an expression, use a JOIN")
+			if p.startsQuery(p.i) {
+				p.i--
+				return &Scalar{p.subquery()}
 			}
 			x := p.expression()
 			p.needOp(")")
@@ -264,11 +262,15 @@ func (p *parser) primary() Expr {
 				p.i++
 				return &Cast{&Literal{Value: value.OfText(s.text), Type: value.TextType, Untyped: true}, value.TimeType}
 			}
-		case "exists", "array", "interval", "row":
+		case "exists":
+			if p.is(tOp, "(") {
+				return &Exists{p.subquery()}
+			}
+		case "array", "interval", "row":
 			p.i--
 			p.unsupported(strings.ToUpper(t.text))
 		}
-		if p.is(tOp, "(") && !reserved[t.text] {
+		if p.is(tOp, "(") && (!reserved[t.text] || t.text == "left" || t.text == "right") {
 			return p.call(t)
 		}
 	}
@@ -278,6 +280,18 @@ func (p *parser) primary() Expr {
 		c.Table, c.Name = c.Name, p.name()
 	}
 	return c
+}
+
+func (p *parser) startsQuery(at int) bool {
+	t := p.toks[at]
+	return t.kind == tWord && (t.text == "select" || t.text == "with")
+}
+
+func (p *parser) subquery() *Query {
+	p.needOp("(")
+	q := p.query()
+	p.needOp(")")
+	return q
 }
 
 func (p *parser) caseExpr() Expr {
@@ -313,10 +327,13 @@ func (p *parser) call(name token) Expr {
 	} else if !p.op(")") {
 		c.Distinct = p.word("distinct")
 		c.Args = list(p, p.expression)
+		if c.Name == "substring" && len(c.Args) == 1 && p.word("from") {
+			c.Args = append(c.Args, p.expression())
+			if p.word("for") {
+				c.Args = append(c.Args, p.expression())
+			}
+		}
 		p.needOp(")")
-	}
-	if p.is(tWord, "over") {
-		p.unsupported("a window function")
 	}
 	if p.word("filter") {
 		p.needOp("(")
@@ -332,5 +349,57 @@ func (p *parser) call(name token) Expr {
 		}
 		c.Args = []Expr{&Case{Whens: []When{{cond, c.Args[0]}}}}
 	}
+	if p.word("over") {
+		c.Over = p.window()
+	}
 	return c
+}
+
+func (p *parser) window() *Window {
+	if !p.is(tOp, "(") {
+		p.unsupported("a named window, write it out after OVER")
+	}
+	p.needOp("(")
+	w := &Window{}
+	if p.word("partition", "by") {
+		w.Partition = list(p, p.expression)
+	}
+	if p.word("order", "by") {
+		w.OrderBy = p.orderList()
+	}
+	if p.is(tWord, "range") || p.is(tWord, "groups") {
+		p.unsupported("a " + strings.ToUpper(p.peek().text) + " frame, ROWS works")
+	}
+	if p.word("rows") {
+		f := &Frame{}
+		if p.word("between") {
+			f.From = p.bound()
+			p.need("and")
+			f.To = p.bound()
+		} else {
+			f.From = p.bound()
+		}
+		if f.From > f.To || f.From == Unbounded || f.To == -Unbounded {
+			panic(Errorf("42P20", "the frame ends before it starts"))
+		}
+		w.Frame = f
+	}
+	p.needOp(")")
+	return w
+}
+
+// bound reads one end of a frame as an offset from the current row.
+func (p *parser) bound() int {
+	if p.word("current", "row") {
+		return 0
+	}
+	n := Unbounded
+	if !p.word("unbounded") {
+		n = min(p.integer(), Unbounded)
+	}
+	if p.word("preceding") {
+		return -n
+	}
+	p.need("following")
+	return n
 }

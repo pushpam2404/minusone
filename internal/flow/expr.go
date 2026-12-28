@@ -1,6 +1,8 @@
 package flow
 
 import (
+	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/pushpam2404/minusone/internal/sql"
@@ -14,11 +16,15 @@ type Expr struct {
 	Text string // canonical form; equal texts mean equal expressions
 	refs []int  // input columns used
 	lit  *sql.Literal
+	// column marks a plain column, which cannot fail.
+	column bool
 }
 
 type scopeColumn struct {
 	table, name string
 	typ         value.Type
+	merged      bool // by USING: only reachable through its table
+	outer       bool // of the enclosing query: inner names win
 }
 
 // binder resolves expressions against a row layout.
@@ -46,30 +52,51 @@ func columnExpr(i int, c scopeColumn) Expr {
 	return Expr{
 		Type: c.typ,
 		Text: name,
-		refs: []int{i},
+		refs: []int{i}, column: true,
 		Eval: func(r value.Row) (value.Value, error) { return r[i], nil },
 	}
 }
 
-func (b *binder) column(c *sql.Column) (Expr, error) {
-	found := -1
-	for i, col := range b.cols {
-		if col.name != c.Name || c.Table != "" && col.table != c.Table {
-			continue
+var errNotColumn = errors.New("not a column")
+
+func (b *binder) column(x sql.Expr) (Expr, error) {
+	if p, ok := x.(*place); ok {
+		c := b.cols[p.i]
+		e := columnExpr(p.i, c)
+		for i, o := range b.cols {
+			if i != p.i && o.name == c.name && o.table == c.table {
+				e.Text += "#" + strconv.Itoa(p.i)
+				break
+			}
+		}
+		return e, nil
+	}
+	c, ok := x.(*sql.Column)
+	if !ok {
+		return Expr{}, errNotColumn
+	}
+	for _, outer := range []bool{false, true} {
+		found := -1
+		for i, col := range b.cols {
+			if col.outer != outer || col.name != c.Name || c.Table == "" && col.merged || c.Table != "" && col.table != c.Table {
+				continue
+			}
+			if found >= 0 {
+				return Expr{}, errAt(c.Pos, sql.CodeAmbiguous, "column reference %q is ambiguous", c.Name)
+			}
+			found = i
 		}
 		if found >= 0 {
-			return Expr{}, errAt(c.Pos, sql.CodeAmbiguous, "column reference %q is ambiguous", c.Name)
+			return columnExpr(found, b.cols[found]), nil
 		}
-		found = i
 	}
-	if found < 0 {
-		name := c.Name
-		if c.Table != "" {
-			name = c.Table + "." + name
-		}
-		return Expr{}, errAt(c.Pos, sql.CodeNoColumn, "column %q does not exist", name)
+	name := c.Name
+	if c.Table != "" {
+		name = c.Table + "." + name
 	}
-	return columnExpr(found, b.cols[found]), nil
+	e := sql.Errorf(sql.CodeNoColumn, "column %q does not exist", name)
+	e.Pos, e.Missing = c.Pos, c
+	return Expr{}, e
 }
 
 // constant spells out the type wherever the digits alone do not give it away:
@@ -81,7 +108,7 @@ func constant(v value.Value, t value.Type) Expr {
 		if t.Kind == value.Text || t.Kind == value.Time {
 			text = "'" + strings.ReplaceAll(text, "'", "''") + "'"
 		}
-		if t == value.Int8 || t == value.Decimal(0) {
+		if t == value.Int8 || t.Kind == value.Numeric && t.Mod == 0 {
 			text += "::" + t.String()
 		}
 	}
@@ -109,6 +136,16 @@ func (b *binder) bindAll(xs ...sql.Expr) ([]Expr, error) {
 }
 
 func (b *binder) bind(x sql.Expr) (Expr, error) {
+	if done, ok := x.(*planned); ok {
+		if b.inner != nil {
+			for i, g := range b.groups {
+				if g.Text == done.e.Text {
+					return columnExpr(i, b.cols[i]), nil
+				}
+			}
+		}
+		return done.e, nil
+	}
 	if b.inner != nil {
 		if e, err := b.inner.bind(x); err == nil {
 			for i, g := range b.groups {
@@ -119,16 +156,19 @@ func (b *binder) bind(x sql.Expr) (Expr, error) {
 				}
 			}
 		}
-		if c, ok := x.(*sql.Column); ok {
-			if _, err := b.inner.bind(x); err != nil {
-				return Expr{}, err
-			}
-			return Expr{}, errAt(c.Pos, sql.CodeGrouping, "column %q must appear in the GROUP BY clause or be used in an aggregate function", c.Name)
+		e, err := b.inner.column(x)
+		if err == nil {
+			return e, sql.Errorf(sql.CodeGrouping, "column %q must appear in the GROUP BY clause or be used in an aggregate function", e.Text)
+		}
+		if err != errNotColumn {
+			return e, err
 		}
 	}
 	switch x := x.(type) {
-	case *sql.Column:
+	case *sql.Column, *place:
 		return b.column(x)
+	case *sql.Exists, *sql.Scalar:
+		return Expr{}, sql.Errorf(sql.CodeUnsupported, "a subquery is not supported here")
 	case *sql.Literal:
 		e := constant(x.Value, x.Type)
 		if x.Untyped {
@@ -152,6 +192,9 @@ func (b *binder) bind(x sql.Expr) (Expr, error) {
 			return value.OfBool(v[0].IsNull() != x.Not), nil
 		}, e), nil
 	case *sql.In:
+		if x.Sub != nil {
+			return Expr{}, sql.Errorf(sql.CodeUnsupported, "a subquery is not supported here")
+		}
 		return b.in(x)
 	case *sql.Like:
 		return b.like(x)
@@ -164,6 +207,9 @@ func (b *binder) bind(x sql.Expr) (Expr, error) {
 		}
 		return cast(e, x.To)
 	case *sql.Call:
+		if x.Over != nil {
+			return Expr{}, errAt(x.Pos, "42P20", "window functions are not allowed here")
+		}
 		if isAggregate(x.Name) {
 			return b.aggregate(x)
 		}
@@ -212,6 +258,7 @@ func settle(e Expr, t value.Type) (Expr, error) {
 	if e.lit == nil {
 		return e, nil
 	}
+	e.lit.Want = t
 	if e.lit.Value.IsNull() {
 		return constant(value.Value{}, t), nil
 	}
@@ -253,6 +300,9 @@ func unify(what string, es []Expr) ([]Expr, value.Type, error) {
 	}
 	if t.Kind == value.Null {
 		t = value.TextType
+	}
+	if t.Kind == value.Numeric {
+		t.Prec = 0
 	}
 	out := make([]Expr, len(es))
 	for i, e := range es {

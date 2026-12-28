@@ -22,8 +22,16 @@ func outOfRange(t value.Type) error {
 
 func fits(i int64, t value.Type) bool { return t.Mod != 4 || i == int64(int32(i)) }
 
+func limited(v value.Value, t value.Type) (value.Value, error) {
+	if t.Overflows(v) {
+		return v, sql.Errorf(sql.CodeOutOfRange, "numeric field overflow: %s holds at most %d digits before the decimal point", t, t.Prec-t.Mod)
+	}
+	return v, nil
+}
+
 func cast(e Expr, t value.Type) (Expr, error) {
 	if e.lit != nil {
+		e.lit.Want = t
 		if e.lit.Value.IsNull() {
 			return constant(value.Value{}, t), nil
 		}
@@ -31,10 +39,14 @@ func cast(e Expr, t value.Type) (Expr, error) {
 		if err != nil {
 			return e, sql.Errorf(sql.CodeBadText, "%s", err.Error())
 		}
+		if _, err := limited(v, t); err != nil {
+			return e, err
+		}
 		return constant(v, t), nil
 	}
 	from := e.Type
-	if from == t {
+	if from == t || from.Kind == value.Numeric && t.Kind == value.Numeric && from.Mod == t.Mod && (t.Prec == 0 || from.Prec > 0 && from.Prec <= t.Prec) {
+		e.Type = t
 		return e, nil
 	}
 	text := e.Text + "::" + t.String()
@@ -56,7 +68,7 @@ func cast(e Expr, t value.Type) (Expr, error) {
 			if err != nil {
 				return out, sql.Errorf(sql.CodeBadText, "%s", err.Error())
 			}
-			return out, nil
+			return limited(out, t)
 		}, e), nil
 	case from.Kind == value.Int && t.Kind == value.Int:
 		return strict(t, text, func(v []value.Value) (value.Value, error) {
@@ -67,11 +79,11 @@ func cast(e Expr, t value.Type) (Expr, error) {
 		}, e), nil
 	case from.Kind == value.Int && t.Kind == value.Numeric:
 		return strict(t, text, func(v []value.Value) (value.Value, error) {
-			return value.OfBig(value.Rescale(big.NewInt(v[0].I), 0, t.Mod)), nil
+			return limited(value.OfBig(value.Rescale(big.NewInt(v[0].I), 0, t.Mod)), t)
 		}, e), nil
 	case from.Kind == value.Numeric && t.Kind == value.Numeric:
 		return strict(t, text, func(v []value.Value) (value.Value, error) {
-			return value.OfBig(value.Rescale(v[0].N, from.Mod, t.Mod)), nil
+			return limited(value.OfBig(value.Rescale(v[0].N, from.Mod, t.Mod)), t)
 		}, e), nil
 	case from.Kind == value.Numeric && t.Kind == value.Int:
 		return strict(t, text, func(v []value.Value) (value.Value, error) {

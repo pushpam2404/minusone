@@ -19,6 +19,34 @@ type from struct {
 	p      *planner
 	inputs []*input
 	scope  []scopeColumn
+	star   []int // what * expands to
+}
+
+// add appends one more input. JOIN ... USING (c) merges the two columns: the
+// right one can then only be reached through its table.
+func (f *from) add(in *input, using []string) error {
+	at := len(f.scope)
+	var merged []int
+	for _, name := range using {
+		right := slices.IndexFunc(in.cols, func(c scopeColumn) bool { return c.name == name })
+		left := slices.IndexFunc(f.star, func(i int) bool { return f.scope[i].name == name })
+		if right < 0 || left < 0 {
+			return sql.Errorf(sql.CodeNoColumn, "column %q specified in USING clause does not exist in both tables", name)
+		}
+		in.cols[right].merged = true
+		in.on = append(in.on, &sql.Binary{Op: "=", L: &sql.Column{Name: name}, R: &sql.Column{Table: in.alias, Name: name}})
+		merged = append(merged, f.star[left])
+		f.star = slices.Delete(f.star, left, left+1)
+	}
+	f.star = append(merged, f.star...)
+	for i, c := range in.cols {
+		if !c.merged {
+			f.star = append(f.star, at+i)
+		}
+	}
+	f.inputs = append(f.inputs, in)
+	f.scope = append(f.scope, in.cols...)
+	return nil
 }
 
 func (f *from) analyze(x sql.Expr, upTo int) (condition, error) {
@@ -123,7 +151,7 @@ func filtered(n Node, cs []condition, by int) Node {
 
 // plan joins the inputs left to right. Conditions run as early as they can:
 // a filter below a join keeps rows out of the join's state.
-func (f *from) plan(where sql.Expr) (Node, error) {
+func (f *from) plan(where []sql.Expr) (Node, error) {
 	at := 0
 	for _, in := range f.inputs {
 		in.at = at
@@ -131,10 +159,10 @@ func (f *from) plan(where sql.Expr) (Node, error) {
 	}
 	var pool []condition
 	for i, in := range f.inputs {
-		if in.from.On == nil || in.from.Left {
+		if in.left {
 			continue
 		}
-		for _, x := range conjuncts(in.from.On) {
+		for _, x := range in.on {
 			c, err := f.analyze(x, i)
 			if err != nil {
 				return nil, err
@@ -142,7 +170,7 @@ func (f *from) plan(where sql.Expr) (Node, error) {
 			pool = append(pool, c)
 		}
 	}
-	for _, x := range conjuncts(where) {
+	for _, x := range where {
 		c, err := f.analyze(x, len(f.inputs)-1)
 		if err != nil {
 			return nil, err
@@ -156,7 +184,7 @@ func (f *from) plan(where sql.Expr) (Node, error) {
 			if c.last != k {
 				continue
 			}
-			if len(c.used) <= 1 && !in.from.Left {
+			if len(c.used) <= 1 && !in.left {
 				alone = append(alone, c)
 			} else {
 				spanning = append(spanning, c)
@@ -176,11 +204,11 @@ func (f *from) plan(where sql.Expr) (Node, error) {
 }
 
 func (f *from) join(left Node, in *input, k int, alone, spanning []condition) (Node, error) {
-	j := &Join{L: left, Left: in.from.Left, RWidth: len(in.cols), Op: f.p.op()}
+	j := &Join{L: left, Left: in.left, RWidth: len(in.cols), Op: f.p.op()}
 	conds := spanning
-	if in.from.Left {
+	if in.left {
 		conds = nil
-		for _, x := range conjuncts(in.from.On) {
+		for _, x := range in.on {
 			c, err := f.analyze(x, k)
 			if err != nil {
 				return nil, err
@@ -189,7 +217,7 @@ func (f *from) join(left Node, in *input, k int, alone, spanning []condition) (N
 		}
 	}
 	var rest []condition
-	for _, c := range conds {
+	for i, c := range conds {
 		l, r, ok, err := f.equality(c, k)
 		if err != nil {
 			return nil, err
@@ -197,6 +225,10 @@ func (f *from) join(left Node, in *input, k int, alone, spanning []condition) (N
 		if !ok {
 			rest = append(rest, c)
 			continue
+		}
+		if in.left {
+			l = guarded(l, conds[:i], 0, func(c condition) bool { return c.last < k })
+			r = guarded(r, conds[:i], in.at, func(c condition) bool { return c.last == k && len(c.used) == 1 })
 		}
 		j.LKeys = append(j.LKeys, l)
 		j.RKeys = append(j.RKeys, r)
@@ -208,16 +240,34 @@ func (f *from) join(left Node, in *input, k int, alone, spanning []condition) (N
 		j.R = filtered(in.node, alone, in.at)
 	}
 	j.On = all(rest)
-	if in.from.Left {
+	if in.left {
 		return filtered(j, spanning, 0), nil
 	}
 	return j, nil
 }
 
+// guarded makes a join key NULL, which matches nothing, where an earlier term of
+// ON is not true: in a.x <> 0 and 10 / a.x = b.y the division must not run first.
+func guarded(key Expr, before []condition, at int, own func(condition) bool) Expr {
+	before = slices.DeleteFunc(slices.Clone(before), func(c condition) bool { return !own(c) })
+	if len(before) == 0 || key.column {
+		return key
+	}
+	guard, eval := shift(all(before), at), key.Eval
+	key.Text = "case when " + guard.Text + " then " + key.Text + " end"
+	key.Eval = func(r value.Row) (value.Value, error) {
+		if v, err := guard.Eval(r); err != nil || !v.True() {
+			return value.Value{}, err
+		}
+		return eval(r)
+	}
+	return key
+}
+
 // useLookup reorders the keys to match the primary key of the right table, if
 // they cover exactly that.
 func (j *Join) useLookup(in *input) bool {
-	if in.rel == nil || in.rel.IsView() || len(j.RKeys) != len(in.rel.Key) {
+	if in.rel == nil || in.rel.Counted() || len(j.RKeys) != len(in.rel.Key) {
 		return false
 	}
 	order := make([]int, len(in.rel.Key))
@@ -238,14 +288,14 @@ func (j *Join) useLookup(in *input) bool {
 }
 
 // seek turns "leading column = constant" into a key prefix for one-off reads.
-// Tables are ordered by primary key and views by their columns.
+// Tables are ordered by primary key, and what has none by its columns.
 func (p *planner) seek(in *input, conds []condition) {
 	src, ok := in.node.(*Source)
 	if !ok || !p.oneOff {
 		return
 	}
 	order := in.rel.Key
-	if in.rel.IsView() {
+	if in.rel.Counted() {
 		order = make([]int, len(in.cols))
 		for i := range order {
 			order[i] = i

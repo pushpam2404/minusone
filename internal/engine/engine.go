@@ -34,6 +34,9 @@ type Engine struct {
 	// and calls Maintain itself.
 	Background func(func())
 	upkeep     atomic.Bool
+
+	// LoadChunk is how many rows a new view reads at a time.
+	LoadChunk int
 }
 
 // state is what readers see: data and the catalog that describes it.
@@ -60,7 +63,7 @@ func Open(fs vfs.FS, opts kv.Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{db: db, subs: map[*Subscription]bool{}}
+	e := &Engine{db: db, subs: map[*Subscription]bool{}, LoadChunk: 1 << 16}
 	e.state.Store(&state{snap: snap, cat: cat})
 	return e, nil
 }
@@ -79,11 +82,13 @@ type Writer struct {
 	base   map[uint32][]flow.Change // table changes the views have not seen
 	views  map[uint32]flow.Delta    // net view changes, for subscribers
 	tables map[uint32][]flow.Change
+
+	loadChunk int
 }
 
 func (e *Engine) writer(cat *catalog) *Writer {
 	return &Writer{
-		tx: e.db.Begin(), cat: cat,
+		tx: e.db.Begin(), cat: cat, loadChunk: e.LoadChunk,
 		base: map[uint32][]flow.Change{}, views: map[uint32]flow.Delta{}, tables: map[uint32][]flow.Change{},
 	}
 }
@@ -279,6 +284,9 @@ func (w *Writer) settle() error {
 }
 
 func rowKey(r *flow.Relation, row value.Row) string {
+	if r.Counted() {
+		return flow.ViewPrefix(r.ID) + value.Key(row)
+	}
 	b := []byte(flow.TablePrefix(r.ID))
 	for _, k := range r.Key {
 		b = value.Append(b, row[k])
@@ -313,6 +321,10 @@ func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 		return err
 	}
 	key := rowKey(r, row)
+	if r.Counted() {
+		w.change(r, row, 1)
+		return flow.Count(w.tx, key, 1)
+	}
 	old, err := w.get(r, key)
 	if err != nil {
 		return err
@@ -325,9 +337,14 @@ func (w *Writer) Insert(r *flow.Relation, row value.Row) error {
 	return nil
 }
 
-// Delete removes the row with the key columns of row, if it is there.
+// Delete removes the row with the key columns of row, if it is there. Without a
+// key it removes one copy of row, which must exist.
 func (w *Writer) Delete(r *flow.Relation, row value.Row) error {
 	key := rowKey(r, row)
+	if r.Counted() {
+		w.change(r, row, -1)
+		return flow.Count(w.tx, key, -1)
+	}
 	old, err := w.get(r, key)
 	if err != nil || old == nil {
 		return err

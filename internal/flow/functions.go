@@ -4,7 +4,6 @@ import (
 	"math/big"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/pushpam2404/minusone/internal/sql"
 	"github.com/pushpam2404/minusone/internal/value"
@@ -14,47 +13,13 @@ func (b *binder) aggregate(x *sql.Call) (Expr, error) {
 	if b.inner == nil || b.aggs == nil {
 		return Expr{}, errAt(x.Pos, sql.CodeGrouping, "aggregate function %s is not allowed here", x.Name)
 	}
-	a := Agg{Fn: x.Name, Distinct: x.Distinct, Out: value.Int8}
-	if x.Star != (len(x.Args) == 0) || len(x.Args) > 1 || x.Star && x.Name != "count" {
-		return Expr{}, errAt(x.Pos, sql.CodeNoFunction, "%s takes exactly one argument", x.Name)
+	args, err := b.inner.bindAll(x.Args...)
+	if err != nil {
+		return Expr{}, err
 	}
-	if x.Distinct && x.Name != "count" {
-		if x.Name != "min" && x.Name != "max" {
-			return Expr{}, errAt(x.Pos, sql.CodeUnsupported, "%s(DISTINCT ...) is not supported", x.Name)
-		}
-		a.Distinct = false
-	}
-	if !x.Star {
-		arg, err := b.inner.bind(x.Args[0])
-		if err != nil {
-			return arg, err
-		}
-		if arg, err = settle(arg, value.TextType); err != nil {
-			return arg, err
-		}
-		a.Arg = arg
-		switch x.Name {
-		case "min", "max":
-			if arg.Type.Kind == value.Bool {
-				return arg, errAt(x.Pos, sql.CodeNoFunction, "%s(%s) does not exist", x.Name, arg.Type)
-			}
-			a.Out = arg.Type
-		case "sum", "avg":
-			if !numeric(arg) {
-				return arg, errAt(x.Pos, sql.CodeNoFunction, "%s(%s) does not exist", x.Name, arg.Type)
-			}
-			switch {
-			case x.Name == "avg":
-				a.Out = value.Decimal(divScale)
-				if arg.Type.Kind == value.Numeric {
-					a.Out.Mod = max(divScale, arg.Type.Mod)
-				}
-			case arg.Type == value.Int8:
-				a.Out = value.Decimal(0)
-			case arg.Type.Kind == value.Numeric:
-				a.Out = arg.Type
-			}
-		}
+	a, err := newAgg(x, args)
+	if err != nil {
+		return Expr{}, err
 	}
 	i, ok := b.args[a.text()]
 	if !ok && len(*b.aggs) == maxAggs {
@@ -67,6 +32,46 @@ func (b *binder) aggregate(x *sql.Call) (Expr, error) {
 	}
 	e := columnExpr(len(b.groups)+i, scopeColumn{name: a.text(), typ: a.Out})
 	return e, nil
+}
+
+// newAgg checks an aggregate call and settles its types.
+func newAgg(x *sql.Call, args []Expr) (Agg, error) {
+	a := Agg{Fn: x.Name, Distinct: x.Distinct && x.Name != "min" && x.Name != "max", Out: value.Int8}
+	if x.Star != (len(args) == 0) || len(args) > 1 || x.Star && x.Name != "count" {
+		return a, errAt(x.Pos, sql.CodeNoFunction, "%s takes exactly one argument", x.Name)
+	}
+	if x.Star {
+		return a, nil
+	}
+	arg, err := settle(args[0], value.TextType)
+	if err != nil {
+		return a, err
+	}
+	a.Arg = arg
+	wrong := errAt(x.Pos, sql.CodeNoFunction, "%s(%s) does not exist", x.Name, arg.Type)
+	switch x.Name {
+	case "min", "max":
+		if arg.Type.Kind == value.Bool {
+			return a, wrong
+		}
+		a.Out = arg.Type
+	case "sum", "avg":
+		if !numeric(arg) {
+			return a, wrong
+		}
+		switch {
+		case x.Name == "avg":
+			a.Out = value.Decimal(divScale)
+			if arg.Type.Kind == value.Numeric {
+				a.Out.Mod = max(divScale, arg.Type.Mod)
+			}
+		case arg.Type == value.Int8:
+			a.Out = value.Decimal(0)
+		case arg.Type.Kind == value.Numeric:
+			a.Out = value.Decimal(arg.Type.Mod)
+		}
+	}
+	return a, nil
 }
 
 func (b *binder) call(x *sql.Call) (Expr, error) {
@@ -83,6 +88,9 @@ func (b *binder) call(x *sql.Call) (Expr, error) {
 		return Expr{}, unknown
 	}
 	text := call(x.Name, args...)
+	if f, ok := textFunctions[x.Name]; ok {
+		return textCall(f, args, text, unknown)
+	}
 	switch x.Name {
 	case "coalesce", "greatest", "least":
 		if len(args) == 0 {
@@ -120,32 +128,29 @@ func (b *binder) call(x *sql.Call) (Expr, error) {
 			}
 			return v[1], nil
 		}, eq, a), err
-	case "lower", "upper", "length":
-		if len(args) != 1 {
+	case "concat":
+		if len(args) == 0 {
 			return Expr{}, unknown
 		}
-		a, err := settle(args[0], value.TextType)
-		if err != nil || a.Type.Kind != value.Text {
+		return concat(args, text)
+	case "sign":
+		if len(args) != 1 || !numeric(args[0]) {
 			return Expr{}, unknown
 		}
-		t := value.TextType
-		if x.Name == "length" {
-			t = value.Int4
+		return sign(args[0], text), nil
+	case "mod":
+		if len(args) != 2 {
+			return Expr{}, unknown
 		}
-		return strict(t, text, func(v []value.Value) (value.Value, error) {
-			switch x.Name {
-			case "lower":
-				return value.OfText(strings.ToLower(v[0].S)), nil
-			case "upper":
-				return value.OfText(strings.ToUpper(v[0].S)), nil
-			}
-			return value.OfInt(int64(utf8.RuneCountInString(v[0].S))), nil
-		}, a), nil
+		return arithmetic("%", args[0], args[1])
+	case "now", "random", "clock_timestamp", "statement_timestamp", "transaction_timestamp":
+		return Expr{}, errAt(x.Pos, sql.CodeUnsupported, "%s() is not supported: a view must depend on its tables alone, so send the value from the client", x.Name)
 	case "abs":
 		if len(args) != 1 || !numeric(args[0]) {
 			return Expr{}, unknown
 		}
 		t := args[0].Type
+		t.Prec = 0
 		return strict(t, text, func(v []value.Value) (value.Value, error) {
 			if t.Kind == value.Numeric {
 				return value.OfBig(new(big.Int).Abs(v[0].N)), nil
@@ -158,7 +163,7 @@ func (b *binder) call(x *sql.Call) (Expr, error) {
 			}
 			return v[0], nil
 		}, args[0]), nil
-	case "round", "floor", "ceil", "ceiling":
+	case "round", "trunc", "floor", "ceil", "ceiling":
 		return rounding(x, args, text, unknown)
 	case "date_trunc", "extract":
 		if len(args) != 2 {
@@ -186,14 +191,14 @@ func coalesce(t value.Type, text string, args []Expr) Expr {
 }
 
 func rounding(x *sql.Call, args []Expr, text string, unknown error) (Expr, error) {
-	if len(args) == 0 || len(args) > 2 || !numeric(args[0]) || len(args) == 2 && x.Name != "round" {
+	if len(args) == 0 || len(args) > 2 || !numeric(args[0]) || len(args) == 2 && x.Name != "round" && x.Name != "trunc" {
 		return Expr{}, unknown
 	}
 	to := 0
 	if len(args) == 2 {
 		lit, ok := x.Args[1].(*sql.Literal)
 		if !ok || lit.Value.Kind != value.Int || lit.Value.I < 0 || lit.Value.I > 100 {
-			return Expr{}, errAt(x.Pos, sql.CodeUnsupported, "the second argument of round must be a constant from 0 to 100")
+			return Expr{}, errAt(x.Pos, sql.CodeUnsupported, "the second argument of %s must be a constant from 0 to 100", x.Name)
 		}
 		to = int(lit.Value.I)
 	}
@@ -203,7 +208,10 @@ func rounding(x *sql.Call, args []Expr, text string, unknown error) (Expr, error
 		return a, err
 	}
 	return strict(value.Decimal(to), text, func(v []value.Value) (value.Value, error) {
-		if x.Name == "round" {
+		if x.Name == "trunc" && to < from {
+			return value.OfBig(new(big.Int).Quo(v[0].N, value.Pow10(from-to))), nil
+		}
+		if x.Name == "round" || x.Name == "trunc" {
 			return value.OfBig(value.Rescale(v[0].N, from, to)), nil
 		}
 		q, m := new(big.Int).DivMod(v[0].N, value.Pow10(from), new(big.Int))
@@ -236,12 +244,13 @@ func (b *binder) timePart(x *sql.Call, args []Expr, text string) (Expr, error) {
 			return value.OfTime(t.UnixMicro()), nil
 		}, at), nil
 	}
-	if _, ok := part(name, time.Unix(0, 0).UTC()); !ok {
+	_, scale, ok := part(name, time.Unix(0, 0).UTC())
+	if !ok {
 		return at, errAt(x.Pos, sql.CodeUnsupported, "extract field %q is not supported", name)
 	}
-	return strict(value.Decimal(0), text, func(v []value.Value) (value.Value, error) {
-		n, _ := part(name, time.UnixMicro(v[0].I).UTC())
-		return value.OfBig(big.NewInt(int64(n))), nil
+	return strict(value.Decimal(scale), text, func(v []value.Value) (value.Value, error) {
+		n, _, _ := part(name, time.UnixMicro(v[0].I).UTC())
+		return value.OfBig(big.NewInt(n)), nil
 	}, at), nil
 }
 
@@ -269,7 +278,24 @@ func truncate(unit string, t time.Time) (time.Time, bool) {
 	return t, false
 }
 
-func part(field string, t time.Time) (int, bool) {
+// part returns a field of t as a decimal: digits and how many follow the point.
+func part(field string, t time.Time) (n int64, scale int, ok bool) {
+	micros := int64(t.Second())*1e6 + int64(t.Nanosecond()/1000)
+	switch field {
+	case "microseconds":
+		return micros, 0, true
+	case "milliseconds":
+		return micros, 3, true
+	case "second":
+		return micros, 6, true
+	case "epoch":
+		return t.UnixMicro(), 6, true
+	}
+	whole, ok := wholePart(field, t)
+	return int64(whole), 0, ok
+}
+
+func wholePart(field string, t time.Time) (int, bool) {
 	switch field {
 	case "minute":
 		return t.Minute(), true
@@ -283,12 +309,22 @@ func part(field string, t time.Time) (int, bool) {
 		return (int(t.Weekday())+6)%7 + 1, true
 	case "doy":
 		return t.YearDay(), true
+	case "week":
+		_, week := t.ISOWeek()
+		return week, true
+	case "isoyear":
+		year, _ := t.ISOWeek()
+		return year, true
 	case "month":
 		return int(t.Month()), true
 	case "quarter":
 		return (int(t.Month()) + 2) / 3, true
 	case "year":
 		return t.Year(), true
+	case "decade":
+		return t.Year() / 10, true
+	case "century":
+		return (t.Year() + 99) / 100, true
 	}
 	return 0, false
 }

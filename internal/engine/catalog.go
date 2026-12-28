@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -17,7 +18,12 @@ const (
 	catalogPrefix = "\x00relation/"
 	nextIDKey     = "\x00next-id"
 	sourcePrefix  = "\x00source/"
+	layoutKey     = "\x00layout"
 )
+
+// layout changes when the stored form of a view's memory does. Reading old state
+// with new operators would give wrong answers without any error.
+const layout = "2"
 
 // catalog is immutable: a change makes a new one.
 type catalog struct {
@@ -82,6 +88,9 @@ func loadCatalog(s flow.Reader) (*catalog, error) {
 		}
 		c = c.with(r)
 	}
+	if b, _, err := s.Get(layoutKey); err != nil || len(c.byID) > 0 && string(b) != layout {
+		return nil, errors.Join(err, errors.New("this database was made by another version of minusone: load the data into a new directory"))
+	}
 	return c, nil
 }
 
@@ -122,6 +131,7 @@ func (w *Writer) register(r *flow.Relation) error {
 		return err
 	}
 	w.tx.Put(catalogKey(id), def)
+	w.tx.Put(layoutKey, []byte(layout))
 	w.cat = w.cat.with(r)
 	return nil
 }
@@ -148,8 +158,8 @@ func (w *Writer) CreateTable(s *sql.CreateTable, origin string) error {
 
 // CreateView plans a query, computes it once and keeps it up to date from then on.
 //
-// shortcut: the first run holds the inputs in memory, split it into chunks once
-// base tables outgrow RAM.
+// shortcut: the result and the view's memory are one transaction and must fit in
+// RAM, load them in several commits once they do not.
 func (w *Writer) CreateView(name, text string, q *sql.Query) error {
 	plan, err := flow.PlanView(q, w.cat.lookup)
 	if err != nil {
@@ -162,12 +172,14 @@ func (w *Writer) CreateView(name, text string, q *sql.Query) error {
 	if err := w.register(r); err != nil {
 		return err
 	}
-	d, err := plan.Root.Step(&flow.Ctx{Tx: w.tx, Init: true, State: flow.StatePrefix(r.ID)})
-	if err != nil {
-		return err
+	var reads []*flow.Relation
+	for _, id := range plan.Reads {
+		reads = append(reads, w.cat.byID[id])
 	}
-	_, err = flow.Apply(w.tx, r.ID, d)
-	return err
+	return plan.Load(w.tx, flow.StatePrefix(r.ID), reads, w.loadChunk, func(d flow.Delta) error {
+		_, err := flow.Apply(w.tx, r.ID, d)
+		return err
+	})
 }
 
 // Drop removes a table or view that nothing else reads.

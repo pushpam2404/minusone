@@ -99,8 +99,12 @@ type Ctx struct {
 	// Init marks the first run. Sources read everything that is stored, and
 	// operators that make a row out of nothing, like COUNT(*) over an empty
 	// table, do so now.
-	Init  bool
-	State string // key prefix for operator state
+	Init bool
+	// Load marks the first runs over tables that are full already, but whose rows
+	// arrive in chunks.
+	Load   bool
+	State  string // key prefix for operator state
+	shared map[*Shared][]Change
 }
 
 // Node is an operator.
@@ -153,6 +157,30 @@ func bump(tx *kv.Tx, key string, n int64) (before, after int64, err error) {
 		tx.Put(key, binary.AppendVarint(nil, after))
 	}
 	return before, after, nil
+}
+
+// bumpRow is bump for operators that keep rows under a key of their own.
+func bumpRow(tx *kv.Tx, key string, c keyed) error {
+	b, _, err := tx.Get(key)
+	if err != nil {
+		return err
+	}
+	n := c.N
+	if b != nil {
+		n += count(b)
+	}
+	if n == 0 {
+		tx.Delete(key)
+	} else {
+		tx.Put(key, append(binary.AppendVarint(nil, n), c.key...))
+	}
+	return nil
+}
+
+// Count adds n copies of the row stored at key.
+func Count(tx *kv.Tx, key string, n int64) error {
+	_, _, err := bump(tx, key, n)
+	return err
 }
 
 func count(b []byte) int64 {

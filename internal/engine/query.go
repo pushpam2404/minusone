@@ -127,23 +127,31 @@ func column(r *flow.Relation, name string) (int, error) {
 	return 0, sql.Errorf(sql.CodeNoColumn, "column %q of relation %q does not exist", name, r.Name)
 }
 
+func insertColumns(r *flow.Relation, names []string) ([]int, error) {
+	var at []int
+	if names == nil {
+		for i := range r.Columns {
+			at = append(at, i)
+		}
+	}
+	for _, name := range names {
+		i, err := column(r, name)
+		if err != nil {
+			return nil, err
+		}
+		at = append(at, i)
+	}
+	return at, nil
+}
+
 func (w *Writer) insert(s *sql.Insert) (int, error) {
 	r, err := w.target(s.Table)
 	if err != nil {
 		return 0, err
 	}
-	var at []int
-	for i := range r.Columns {
-		if s.Columns == nil {
-			at = append(at, i)
-		}
-	}
-	for _, name := range s.Columns {
-		i, err := column(r, name)
-		if err != nil {
-			return 0, err
-		}
-		at = append(at, i)
+	at, err := insertColumns(r, s.Columns)
+	if err != nil {
+		return 0, err
 	}
 	for _, exprs := range s.Rows {
 		if len(exprs) > len(at) || s.Columns != nil && len(exprs) != len(at) {
@@ -164,16 +172,19 @@ func (w *Writer) insert(s *sql.Insert) (int, error) {
 
 // matching finds the rows a WHERE selects, followed by extra computed columns.
 func (w *Writer) matching(r *flow.Relation, where sql.Expr, extra []sql.SelectItem) ([]value.Row, error) {
-	items := append([]sql.SelectItem{{}}, extra...)
-	res, err := query(w.tx.Fork(), w.cat, &sql.Query{Selects: []*sql.Select{{
-		Items: items,
-		From:  []sql.FromItem{{Table: r.Name, Alias: r.Name}},
-		Where: where,
-	}}})
+	res, err := query(w.tx.Fork(), w.cat, matchingQuery(r, where, extra))
 	if err != nil {
 		return nil, err
 	}
 	return res.Rows, nil
+}
+
+func matchingQuery(r *flow.Relation, where sql.Expr, extra []sql.SelectItem) *sql.Query {
+	return &sql.Query{Selects: []*sql.Select{{
+		Items: append([]sql.SelectItem{{}}, extra...),
+		From:  []sql.FromItem{{Table: r.Name, Alias: r.Name}},
+		Where: where,
+	}}}
 }
 
 func (w *Writer) delete(s *sql.Delete) (int, error) {
@@ -193,20 +204,29 @@ func (w *Writer) delete(s *sql.Delete) (int, error) {
 	return len(rows), nil
 }
 
+// assignments returns the columns that SET changes and their new values.
+func assignments(r *flow.Relation, set []sql.Assignment) ([]int, []sql.SelectItem, error) {
+	var at []int
+	var values []sql.SelectItem
+	for _, a := range set {
+		i, err := column(r, a.Column)
+		if err != nil {
+			return nil, nil, err
+		}
+		at = append(at, i)
+		values = append(values, sql.SelectItem{Expr: &sql.Cast{X: a.Value, To: r.Columns[i].Type}})
+	}
+	return at, values, nil
+}
+
 func (w *Writer) update(s *sql.Update) (int, error) {
 	r, err := w.target(s.Table)
 	if err != nil {
 		return 0, err
 	}
-	var at []int
-	var extra []sql.SelectItem
-	for _, a := range s.Set {
-		i, err := column(r, a.Column)
-		if err != nil {
-			return 0, err
-		}
-		at = append(at, i)
-		extra = append(extra, sql.SelectItem{Expr: &sql.Cast{X: a.Value, To: r.Columns[i].Type}})
+	at, extra, err := assignments(r, s.Set)
+	if err != nil {
+		return 0, err
 	}
 	rows, err := w.matching(r, s.Where, extra)
 	if err != nil {
@@ -215,7 +235,7 @@ func (w *Writer) update(s *sql.Update) (int, error) {
 	// Take every old row out before putting new ones in, so that
 	// SET id = id + 1 does not trip over its own neighbours.
 	for _, row := range rows {
-		if err := w.Delete(r, row); err != nil {
+		if err := w.Delete(r, row[:len(r.Columns)]); err != nil {
 			return 0, err
 		}
 	}
@@ -234,6 +254,6 @@ func (w *Writer) update(s *sql.Update) (int, error) {
 // Contents returns everything stored in a table or view, including the errors a
 // view carries.
 func (e *Engine) Contents(r *flow.Relation) (flow.Delta, error) {
-	src := &flow.Source{Rel: r.ID, View: r.IsView()}
+	src := &flow.Source{Rel: r.ID, Counted: r.Counted()}
 	return src.Step(&flow.Ctx{Tx: e.db.Fork(e.state.Load().snap), Init: true})
 }

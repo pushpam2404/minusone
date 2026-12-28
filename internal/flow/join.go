@@ -23,6 +23,8 @@ type Join struct {
 	Left         bool
 	RWidth       int
 	Lookup       uint32 // table to look up instead of right state, or 0
+	NullSafe     int    // for the first this many keys, NULL equals NULL
+	Quiet        bool   // a left key that fails just finds no partner
 	Op           uint16
 }
 
@@ -31,12 +33,13 @@ const (
 	partR = 1
 )
 
-// joinKey returns false when some key is NULL, which never equals anything.
-func joinKey(exprs []Expr, row value.Row) (string, bool, error) {
+// joinKey returns false when some key is NULL, which equals nothing, apart from
+// the first nullSafe keys.
+func joinKey(exprs []Expr, row value.Row, nullSafe int) (string, bool, error) {
 	var b []byte
-	for _, e := range exprs {
+	for i, e := range exprs {
 		v, err := e.Eval(row)
-		if err != nil || v.IsNull() {
+		if err != nil || v.IsNull() && i >= nullSafe {
 			return "", false, err
 		}
 		b = value.Append(b, v)
@@ -102,8 +105,8 @@ func (j *Join) side(out *Delta, in Delta, keys []Expr, left bool) ([]side, error
 	out.Errs = append(out.Errs, in.Errs...)
 	var rows []side
 	for _, c := range consolidate(in.Rows) {
-		key, ok, err := joinKey(keys, c.Row)
-		if err != nil {
+		key, ok, err := joinKey(keys, c.Row, j.NullSafe)
+		if err != nil && !(left && j.Quiet) {
 			if err := out.fail(err, c.N); err != nil {
 				return nil, err
 			}
@@ -123,7 +126,7 @@ func (j *Join) Step(ctx *Ctx) (Delta, error) {
 		return out, err
 	}
 	var dr Delta
-	if j.Lookup == 0 || !ctx.Init {
+	if j.Lookup == 0 || !ctx.Init && !ctx.Load {
 		if dr, err = j.R.Step(ctx); err != nil {
 			return out, err
 		}

@@ -42,7 +42,8 @@ func SortBytes(keys []SortKey, row value.Row) (string, error) {
 type TopK struct {
 	In            Node
 	Keys          []SortKey
-	Limit, Offset int64 // Limit < 0 means no limit
+	Limit, Offset int64  // Limit < 0 means no limit
+	By            []Expr // the limit holds for each value of these on its own
 	Op            uint16
 }
 
@@ -80,42 +81,53 @@ func (o *TopK) Step(ctx *Ctx) (Delta, error) {
 		return in, err
 	}
 	out := Delta{Errs: in.Errs}
-	prefix := opPrefix(ctx, o.Op, 0)
+	parts := map[string][]keyed{}
+	var order []string
+	for _, c := range consolidate(in.Rows) {
+		by, err := evalAll(o.By, c.Row)
+		if err != nil {
+			return out, err // these are plain columns
+		}
+		k := value.Key(by)
+		if parts[k] == nil {
+			order = append(order, k)
+		}
+		parts[k] = append(parts[k], c)
+	}
+	for _, k := range order {
+		if err := o.step(ctx, &out, opPrefix(ctx, o.Op, 0)+k, parts[k]); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+func (o *TopK) step(ctx *Ctx, out *Delta, prefix string, in []keyed) error {
 	before, err := o.window(ctx, prefix)
 	if err != nil {
-		return out, err
+		return err
 	}
-	for _, c := range consolidate(in.Rows) {
+	for _, c := range in {
 		sortKey, err := SortBytes(o.Keys, c.Row)
 		if err != nil {
 			if err := out.fail(err, c.N); err != nil {
-				return out, err
+				return err
 			}
 			continue
 		}
-		b, _, err := ctx.Tx.Get(prefix + sortKey)
-		if err != nil {
-			return out, err
-		}
-		n := c.N
-		if b != nil {
-			n += count(b)
-		}
-		if n == 0 {
-			ctx.Tx.Delete(prefix + sortKey)
-		} else {
-			ctx.Tx.Put(prefix+sortKey, append(binary.AppendVarint(nil, n), c.key...))
+		if err := bumpRow(ctx.Tx, prefix+sortKey, c); err != nil {
+			return err
 		}
 	}
 	after, err := o.window(ctx, prefix)
 	if err != nil {
-		return out, err
+		return err
 	}
 	for _, c := range before {
 		after = append(after, Change{c.Row, -c.N})
 	}
-	out.Rows = Net(after)
-	return out, nil
+	out.Rows = append(out.Rows, Net(after)...)
+	return nil
 }
 
 func (o *TopK) Describe() (string, []Node) {
@@ -133,5 +145,9 @@ func (o *TopK) Describe() (string, []Node) {
 	if o.Offset > 0 {
 		s += fmt.Sprintf(" after %d", o.Offset)
 	}
-	return s + " by " + texts(keys), []Node{o.In}
+	s += " by " + texts(keys)
+	if len(o.By) > 0 {
+		s += " for each " + texts(o.By)
+	}
+	return s, []Node{o.In}
 }

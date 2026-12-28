@@ -91,11 +91,6 @@ func (s *Session) exec(stmt sql.Statement) (*Result, error) {
 		})
 		return r, err
 	}
-	switch stmt.(type) {
-	case *sql.Insert, *sql.Update, *sql.Delete:
-	default:
-		return nil, sql.Errorf(sql.CodeInTx, "tables and views cannot be created or dropped inside a transaction block")
-	}
 	r, err := s.w.Exec(stmt)
 	if err == nil {
 		s.wrote = true

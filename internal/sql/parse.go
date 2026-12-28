@@ -14,6 +14,7 @@ type parser struct {
 	params   []value.Value
 	depth    int
 	maxParam int
+	uses     map[int][]*Literal // where each parameter appears
 }
 
 // Parse reads every statement in src.
@@ -25,12 +26,30 @@ func Parse(src string) ([]Statement, error) {
 // ParseParams reads src with $1, $2 ... replaced by params, and returns how many
 // parameters the text mentions. Missing parameters read as NULL, which is enough
 // to work out result types.
-func ParseParams(src string, params []value.Value) (out []Statement, count int, err error) {
-	toks, err := lex(src)
+func ParseParams(src string, params []value.Value) ([]Statement, int, error) {
+	out, p, err := parse(src, params)
 	if err != nil {
 		return nil, 0, err
 	}
-	p := &parser{src: src, toks: toks, params: params}
+	return out, p.maxParam, nil
+}
+
+// ParseUses reads src and returns the places where each parameter is used.
+// Planning the statement fills in what type every place wants.
+func ParseUses(src string) ([]Statement, map[int][]*Literal, error) {
+	out, p, err := parse(src, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, p.uses, nil
+}
+
+func parse(src string, params []value.Value) (out []Statement, p *parser, err error) {
+	toks, err := lex(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	p = &parser{src: src, toks: toks, params: params, uses: map[int][]*Literal{}}
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(*Error)
@@ -44,7 +63,7 @@ func ParseParams(src string, params []value.Value) (out []Statement, count int, 
 		for p.op(";") {
 		}
 		if p.peek().kind == tEOF {
-			return out, p.maxParam, nil
+			return out, p, nil
 		}
 		out = append(out, p.statement())
 		if p.peek().kind != tEOF && !p.op(";") {
@@ -291,9 +310,6 @@ func (p *parser) createTable() Statement {
 			}
 		}
 	})
-	if t.Key == nil {
-		panic(Errorf(CodeUnsupported, "table %q needs a PRIMARY KEY", t.Name))
-	}
 	return t
 }
 
@@ -334,7 +350,7 @@ func (p *parser) typeName() value.Type {
 		if len(mods) != 2 || mods[0] < 1 || mods[0] > 1000 || mods[1] > mods[0] {
 			panic(Errorf(CodeSyntax, "numeric precision and scale are out of range"))
 		}
-		return value.Decimal(mods[1])
+		return value.Type{Kind: value.Numeric, Mod: mods[1], Prec: mods[0]}
 	}
 	p.i--
 	p.unsupported("type " + t.text)
@@ -365,31 +381,21 @@ func (p *parser) query() *Query {
 		})
 	}
 	q.Selects = append(q.Selects, p.selectBody())
-	for {
-		if p.word("union", "all") {
-			q.Selects = append(q.Selects, p.selectBody())
-			continue
+	for n := 0; p.word("union"); {
+		p.link(&n)
+		all := p.word("all")
+		q.Selects = append(q.Selects, p.selectBody())
+		if !all {
+			// a UNION b is SELECT DISTINCT * FROM (a UNION ALL b).
+			both := FromItem{Sub: &Query{Selects: q.Selects}, Alias: "union"}
+			q.Selects = []*Select{{Distinct: true, Items: []SelectItem{{}}, From: []FromItem{both}}}
 		}
-		if p.is(tWord, "union") || p.is(tWord, "except") || p.is(tWord, "intersect") {
-			p.unsupported(strings.ToUpper(p.peek().text) + " (UNION ALL works)")
-		}
-		break
+	}
+	if p.is(tWord, "except") || p.is(tWord, "intersect") {
+		p.unsupported(strings.ToUpper(p.peek().text))
 	}
 	if p.word("order", "by") {
-		q.OrderBy = list(p, func() OrderItem {
-			o := OrderItem{Expr: p.expression()}
-			if p.word("desc") {
-				o.Desc, o.NullsFirst = true, true
-			} else {
-				p.word("asc")
-			}
-			if p.word("nulls", "first") {
-				o.NullsFirst = true
-			} else if p.word("nulls", "last") {
-				o.NullsFirst = false
-			}
-			return o
-		})
+		q.OrderBy = p.orderList()
 	}
 	for {
 		switch {
@@ -403,6 +409,23 @@ func (p *parser) query() *Query {
 			return q
 		}
 	}
+}
+
+func (p *parser) orderList() []OrderItem {
+	return list(p, func() OrderItem {
+		o := OrderItem{Expr: p.expression()}
+		if p.word("desc") {
+			o.Desc, o.NullsFirst = true, true
+		} else {
+			p.word("asc")
+		}
+		if p.word("nulls", "first") {
+			o.NullsFirst = true
+		} else if p.word("nulls", "last") {
+			o.NullsFirst = false
+		}
+		return o
+	})
 }
 
 func (p *parser) selectBody() *Select {
@@ -490,9 +513,7 @@ func (p *parser) joins(s *Select) {
 		f := p.fromItem()
 		f.Left = left
 		if p.word("using") {
-			for _, c := range parens(p, p.name) {
-				f.On = and(f.On, &Binary{"=", &Column{Table: s.From[len(s.From)-1].Alias, Name: c}, &Column{Table: f.Alias, Name: c}})
-			}
+			f.Using = parens(p, p.name)
 		} else {
 			p.need("on")
 			f.On = p.expression()
