@@ -78,11 +78,7 @@ func loadCatalog(s flow.Reader) (*catalog, error) {
 			return nil, err
 		}
 		if r.IsView() {
-			q, err := sql.ParseQuery(r.Text)
-			if err != nil {
-				return nil, err
-			}
-			if r.Plan, err = flow.PlanView(q, c.lookup); err != nil {
+			if err := r.Replan(c.lookup); err != nil {
 				return nil, err
 			}
 		}
@@ -178,14 +174,19 @@ func (w *Writer) CreateView(name, text string, q *sql.Query) error {
 	if r.ID, err = nextID(w.tx); err != nil {
 		return err
 	}
+	return w.fill(r)
+}
+
+// fill registers a view and computes it.
+func (w *Writer) fill(r *flow.Relation) error {
 	if err := w.register(r); err != nil {
 		return err
 	}
 	var reads []*flow.Relation
-	for _, id := range plan.Reads {
+	for _, id := range r.Plan.Reads {
 		reads = append(reads, w.cat.byID[id])
 	}
-	return plan.Load(w.tx, flow.StatePrefix(r.ID), reads, w.loadChunk, func(d flow.Delta) error {
+	return r.Plan.Load(w.tx, flow.StatePrefix(r.ID), reads, w.loadChunk, func(d flow.Delta) error {
 		_, err := flow.Apply(w.tx, r.ID, d)
 		return err
 	})

@@ -265,15 +265,24 @@ func (w *Writer) settle() error {
 		}
 	}
 	w.base = map[uint32][]flow.Change{}
+	return w.propagate(in, 0)
+}
+
+// propagate takes changes through the views. Views that read the relation altered
+// are computed anew, because their memory holds rows of the old shape.
+func (w *Writer) propagate(in map[uint32]flow.Delta, altered uint32) error {
 	for _, v := range w.cat.views {
-		if !slices.ContainsFunc(v.Plan.Reads, func(id uint32) bool { _, ok := in[id]; return ok }) {
-			continue
+		var d flow.Delta
+		var err error
+		if slices.Contains(v.Plan.Reads, altered) {
+			d, err = w.rebuild(v)
+		} else if slices.ContainsFunc(v.Plan.Reads, func(id uint32) bool { _, ok := in[id]; return ok }) {
+			d, err = v.Plan.Root.Step(&flow.Ctx{Tx: w.tx, In: in, State: flow.StatePrefix(v.ID)})
+			if err == nil {
+				d, err = flow.Apply(w.tx, v.ID, d)
+			}
 		}
-		d, err := v.Plan.Root.Step(&flow.Ctx{Tx: w.tx, In: in, State: flow.StatePrefix(v.ID)})
 		if err != nil {
-			return err
-		}
-		if d, err = flow.Apply(w.tx, v.ID, d); err != nil {
 			return err
 		}
 		if len(d.Rows) == 0 && len(d.Errs) == 0 {

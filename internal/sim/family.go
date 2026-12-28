@@ -210,8 +210,9 @@ func (r *run) relative(m model) (text string, next model, refused string) {
 		text, ok = fmt.Sprintf("delete from %s where id between %d and %d", name, lo, lo+hi), next.remove(name, ids)
 	default:
 		text = r.alter(next, name)
-		for view, q := range m.views {
-			if strings.HasPrefix(view, "k") && strings.Contains(q+" ", " "+name+" ") {
+		_, gone, dropped := strings.Cut(text, " drop column ")
+		for _, v := range r.e.Relations() {
+			if dropped && name == "c" && m.views[v.Name] != "" && familyViewUses(v, gone) {
 				return text, m, sql.CodeDependent
 			}
 		}
@@ -385,6 +386,17 @@ func (r *run) familyView() (name, query string) {
 		"select c."+key+" as x, count(*) as n, count(p.id) as found from c left join p on c."+key+" = p.id group by c."+key,
 		"select c.* from c where c."+key+" > 3",
 		"select p.id from p except select c."+key+" from c")
+}
+
+// familyViewUses reads it off the text, not the plan. The columns of c.* are those
+// the view was created with.
+func familyViewUses(v *flow.Relation, column string) bool {
+	if !strings.HasPrefix(v.Name, "k") {
+		return false
+	}
+	star := strings.HasPrefix(v.Text, "select c.* ")
+	return strings.Contains(v.Text+" ", "c."+column+" ") ||
+		star && slices.ContainsFunc(v.Columns, func(c flow.Column) bool { return c.Name == column })
 }
 
 // refusal checks that a statement failed with the code the model asks for.

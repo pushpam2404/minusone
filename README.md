@@ -127,7 +127,7 @@ table changes (+1 / -1) ─────────────────┘
 
 Queries: every join including `FULL` and `NATURAL`, `GROUP BY`, `HAVING`, `DISTINCT`, `DISTINCT ON`, `UNION`, `INTERSECT`, `EXCEPT`, `WITH`, subqueries anywhere (`EXISTS`, `IN`, scalar, correlated), window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value` and the aggregates, with `ROWS`, `RANGE` and `GROUPS` frames), `ORDER BY ... LIMIT`, `FILTER`, `CASE` and the common text, number and date functions. All of it works in a view that stays current, and views can read other views. `now()` works everywhere except in a view, which could not stay right as time passes.
 
-Writes: `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, `ON CONFLICT` and transactions. Tables can have defaults, `CHECK`, `UNIQUE` and foreign keys with `ON DELETE CASCADE` or `SET NULL`, and do not need a primary key. `ALTER TABLE` can add a column, with its constraints, and drop one.
+Writes: `INSERT` (also from a `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, `ON CONFLICT` and transactions. Tables can have defaults, `CHECK`, `UNIQUE` and foreign keys with `ON DELETE CASCADE` or `SET NULL`, and do not need a primary key. `ALTER TABLE` can add a column, with its constraints, and drop one. Views that read the table are rebuilt in the same transaction and keep the columns they were created with, as in Postgres.
 
 Types: `int`, `bigint`, `numeric(p,s)`, `text`, `boolean`, `timestamptz`. Dates, UUIDs, JSON and enums from a Postgres you follow arrive as text.
 
@@ -137,8 +137,8 @@ Clients: `psql` with `\d`, and the drivers psycopg 3, asyncpg and node `pg`. The
 
 - **SQL:** no recursive queries, `UPDATE ... FROM`, `ON UPDATE CASCADE` or deferred constraints, and no `RIGHT` or `FULL JOIN` inside a correlated subquery. These are errors, never a wrong answer.
 - **Different from Postgres:** text sorts by bytes, time is always UTC, and `avg` always has 16 decimals. Constraints get generated names. A foreign key can only point to a primary key, with exactly the same types.
-- **`ALTER TABLE`:** only `ADD COLUMN` and `DROP COLUMN`. If a view reads the table, you have to drop the view first and create it again.
-- **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result, and `ALTER TABLE` for the whole table.
+- **`ALTER TABLE`:** only `ADD COLUMN` and `DROP COLUMN`. A column that a view uses cannot be dropped before the view is.
+- **Cost:** a change to a window function recomputes its whole partition. Creating a view needs memory for its result, and `ALTER TABLE` for the whole table and the views that read it.
 - **Writers that overlap:** if someone else commits while your transaction is open, yours fails with 40001 and has to run again. That includes a driver's batch.
 - **Following Postgres:** a table cannot be read until its first copy is done. It needs a primary key, and `float` columns or `numeric` without a scale have to be left out of the publication. One upstream transaction can be 512 MB at most.
 - **One machine:** there is no replication and no failover.

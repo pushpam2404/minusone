@@ -142,6 +142,80 @@ insert into p (c) values ('last'), ('last')
 alter table p add again int default 1, drop c
 `)
 
+var viewedAlters = strings.TrimSpace(`
+create table t (id int primary key, a int, b text, spare int)
+create table u (id int primary key, a int, c int)
+create table bare (x int, y int)
+insert into t values (1, 10, 'x', 7), (2, 20, 'y', 8), (3, 20, 'y', 9)
+insert into u values (1, 10, 5), (2, 30, 6)
+insert into bare values (1, 1), (1, 2)
+create materialized view star as select * from u
+create materialized view stars as select t.a, u.* from t join u on t.id = u.id
+create materialized view top as select a, count(*) as n from star group by a
+create materialized view nat as select a, b, c from t natural join (select a, c from u) s
+create materialized view natural_all as select count(*) as n from bare natural join u
+create materialized view inside as select id from t where exists (select 1 from u where u.id = t.id and b = 'x')
+create materialized view plain as select b, c from t join u on t.id = u.id
+create materialized view uniq as select count(*) as n from (select distinct * from bare) s
+create materialized view keyless as select x, count(*) as n from bare group by x
+alter table u add b text default 'zzz'
+alter table u add x int default 1
+insert into u values (3, 20, 7, 'y', 2)
+alter table u add spare int default 4, drop x
+update u set c = c + 1
+alter table t drop spare
+alter table t add spare int default 0
+insert into t values (4, 30, 'x', 1)
+alter table t drop b
+alter table t drop a
+alter table t drop id
+alter table u drop c
+alter table u drop a
+alter table u drop b, add b int default 3
+insert into u values (4, 40, 1, 2, 3)
+alter table bare add id int
+alter table bare add k int default 1 not null
+alter table bare drop k
+alter table bare drop y
+insert into bare values (2, 2, 2)
+drop materialized view uniq
+alter table bare drop y
+insert into bare values (1, 9)
+delete from u where id = 1
+drop materialized view natural_all
+alter table bare drop x
+drop materialized view keyless
+alter table bare drop x
+alter table u drop a, drop b
+drop materialized view top
+drop materialized view star
+drop materialized view stars
+drop materialized view nat
+alter table u drop a
+delete from t where id = 2
+create table keyed (id int primary key, a int)
+insert into keyed values (1, 5), (2, 5), (3, 0)
+create materialized view per as select a, count(*) as n from keyed group by a
+create materialized view ratio as select 10 / a as q from keyed
+create materialized view ratios as select count(*) as n from ratio
+alter table keyed drop id
+select * from ratio
+insert into keyed values (5), (2)
+delete from keyed where a = 0
+select * from ratio
+select * from ratios
+select * from per
+delete from keyed
+alter table keyed add id int primary key
+insert into keyed values (5, 1), (6, 2)
+select * from ratio
+select * from per
+`)
+
+func TestAltersUnderViews(t *testing.T) {
+	compareScript(t, viewedAlters, "t", "u", "bare", "star", "stars", "top", "nat", "natural_all", "inside", "plain", "uniq", "keyless")
+}
+
 func TestWrites(t *testing.T) {
 	compareScript(t, writes, "p", "c", "g", "two", "kid", "tree", "d", "e")
 }

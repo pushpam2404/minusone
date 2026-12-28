@@ -15,7 +15,13 @@ type Column struct {
 	Type    value.Type
 	NotNull bool
 	Default string `json:",omitempty"` // the expression as written
+	// Added is the id that ALTER TABLE took when it added the column. Views with a
+	// lower id were there before and do not know the column.
+	Added uint32 `json:",omitempty"`
 }
+
+// unseen is the name of a column that a view does not know. No query can write it.
+const unseen = "\x00"
 
 // Relation is a stored table, or a view that is kept up to date.
 type Relation struct {
@@ -64,6 +70,13 @@ type Plan struct {
 	Hidden        int // trailing columns that exist only for sorting
 	Limit, Offset int64
 	by            []Expr // LIMIT counts separately for each value of these
+	used          map[uint32]map[string]*bool
+}
+
+// Uses says whether the query names a column of a relation, or has it in a *.
+func (p *Plan) Uses(rel uint32, column string) bool {
+	used := p.used[rel][column]
+	return used != nil && *used
 }
 
 type planner struct {
@@ -71,20 +84,44 @@ type planner struct {
 	oneOff bool
 	ops    *uint16
 	ctes   []sql.CTE
-	reads  map[uint32]bool
+	reads  map[uint32]map[string]*bool // columns by name, and whether they are used
 	depth  int
 	domain *domain // columns of the enclosing query, for the next query planned
 }
 
 // PlanView plans a query whose result will be maintained.
 func PlanView(q *sql.Query, lookup func(string) *Relation) (*Plan, error) {
-	p := &planner{lookup: lookup, ops: new(uint16), reads: map[uint32]bool{}}
+	p := &planner{lookup: lookup, ops: new(uint16), reads: map[uint32]map[string]*bool{}}
 	return p.top(q)
+}
+
+// Replan plans the query of an existing view again. It means what it meant when
+// the view was created, whatever columns its tables have got since.
+func (r *Relation) Replan(lookup func(string) *Relation) error {
+	q, err := sql.ParseQuery(r.Text)
+	if err != nil {
+		return err
+	}
+	r.Plan, err = PlanView(q, func(name string) *Relation {
+		in := lookup(name)
+		if in == nil {
+			return nil
+		}
+		known := *in
+		known.Columns = slices.Clone(in.Columns)
+		for i, c := range known.Columns {
+			if c.Added > r.ID {
+				known.Columns[i].Name = unseen
+			}
+		}
+		return &known
+	})
+	return err
 }
 
 // PlanOnce plans a query that runs once.
 func PlanOnce(q *sql.Query, lookup func(string) *Relation) (*Plan, error) {
-	p := &planner{lookup: lookup, oneOff: true, ops: new(uint16), reads: map[uint32]bool{}}
+	p := &planner{lookup: lookup, oneOff: true, ops: new(uint16), reads: map[uint32]map[string]*bool{}}
 	return p.top(q)
 }
 
@@ -102,6 +139,7 @@ func (p *planner) top(q *sql.Query) (*Plan, error) {
 		plan.Reads = append(plan.Reads, id)
 	}
 	slices.Sort(plan.Reads)
+	plan.used = p.reads
 	return plan, nil
 }
 
@@ -347,11 +385,23 @@ func (p *planner) input(f sql.FromItem) (*input, error) {
 		if in.rel == nil {
 			return nil, sql.Errorf(sql.CodeNoTable, "relation %q does not exist", f.Table)
 		}
-		p.reads[in.rel.ID] = true
+		if p.reads[in.rel.ID] == nil {
+			p.reads[in.rel.ID] = map[string]*bool{}
+		}
 		in.node, cols = &Source{Rel: in.rel.ID, Name: in.rel.Name, Counted: in.rel.Counted()}, in.rel.Columns
 	}
 	for _, c := range cols {
-		in.cols = append(in.cols, scopeColumn{table: f.Alias, name: c.Name, typ: c.Type})
+		col := scopeColumn{table: f.Alias, name: c.Name, typ: c.Type}
+		if c.Name == unseen {
+			col.table, col.merged = "", true // out of reach for names and for *
+		} else if in.rel != nil {
+			used := p.reads[in.rel.ID]
+			if used[c.Name] == nil {
+				used[c.Name] = new(bool)
+			}
+			col.used = used[c.Name]
+		}
+		in.cols = append(in.cols, col)
 	}
 	return in, nil
 }

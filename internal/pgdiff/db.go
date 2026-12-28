@@ -91,7 +91,8 @@ func (p *pair) ask(query string) (mine, theirs answer) {
 			mine.rows = append(mine.rows, join(cells, numeric))
 		}
 	}
-	rows, err := p.pg.exec(query)
+	// Postgres does not keep materialized views current, but plain ones are.
+	rows, err := p.pg.exec(strings.Replace(query, " materialized view", " view", 1))
 	theirs.err = err
 	for _, cells := range rows {
 		theirs.rows = append(theirs.rows, join(cells, numeric))

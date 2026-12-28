@@ -63,7 +63,8 @@ func (e *Engine) publish(commit uint64, w *Writer) {
 	e.subsMu.Lock()
 	defer e.subsMu.Unlock()
 	for s := range e.subs {
-		if w.cat.byID[s.Relation.ID] != s.Relation {
+		// A view keeps its columns when it is rebuilt.
+		if now := w.cat.byID[s.Relation.ID]; now == nil || now != s.Relation && !now.IsView() {
 			e.end(s, "55000", "subscription ended: the relation was altered or dropped")
 			continue
 		}

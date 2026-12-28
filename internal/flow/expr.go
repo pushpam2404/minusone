@@ -23,8 +23,15 @@ type Expr struct {
 type scopeColumn struct {
 	table, name string
 	typ         value.Type
-	merged      bool // by USING: only reachable through its table
-	outer       bool // of the enclosing query: inner names win
+	merged      bool  // by USING: only reachable through its table
+	outer       bool  // of the enclosing query: inner names win
+	used        *bool // set once an expression reads it; nil if nobody asks
+}
+
+func (c scopeColumn) use() {
+	if c.used != nil {
+		*c.used = true
+	}
 }
 
 // binder resolves expressions against a row layout.
@@ -62,6 +69,7 @@ var errNotColumn = errors.New("not a column")
 func (b *binder) column(x sql.Expr) (Expr, error) {
 	if p, ok := x.(*place); ok {
 		c := b.cols[p.i]
+		c.use()
 		e := columnExpr(p.i, c)
 		for i, o := range b.cols {
 			if i != p.i && o.name == c.name && o.table == c.table {
@@ -87,6 +95,7 @@ func (b *binder) column(x sql.Expr) (Expr, error) {
 			found = i
 		}
 		if found >= 0 {
+			b.cols[found].use()
 			return columnExpr(found, b.cols[found]), nil
 		}
 	}

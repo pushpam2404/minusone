@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"math/rand/v2"
 	"strings"
 	"testing"
 
+	"github.com/pushpam2404/minusone/internal/kv"
 	"github.com/pushpam2404/minusone/internal/value"
+	"github.com/pushpam2404/minusone/internal/vfs"
 )
 
 func TestSchemaChangesInTransactions(t *testing.T) {
@@ -66,13 +69,48 @@ func TestParamTypes(t *testing.T) {
 	}
 }
 
+func TestAlterRebuildsViews(t *testing.T) {
+	disk := vfs.NewFaulty(rand.New(rand.NewPCG(1, 1)))
+	e, err := Open(disk, kv.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := e.Session()
+	run(t, s, "create table t (tie int, id int primary key, p int); insert into t values (2, 1, 0), (1, 2, 0)")
+	run(t, s, "create materialized view v as select id, p, row_number() over (order by p) as n from t")
+	run(t, s, "create materialized view first as select * from v where n = 1")
+	sub, err := e.Subscribe("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-sub.Updates
+	run(t, s, "alter table t add x int default 5, drop tie")
+	run(t, s, "insert into t values (0, 0, 9)")
+	for _, want := range []string{"row 2 replaced by row 1", "row 1 replaced by row 0"} {
+		if u := <-sub.Updates; len(u.Rows) != 2 {
+			t.Fatalf("the subscriber saw %v, want %s", u.Rows, want)
+		}
+	}
+	if got := run(t, s, "alter table t drop p"); !strings.Contains(got, `view "v" uses it`) {
+		t.Fatal(got)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if e, err = Open(disk, kv.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	s = e.Session()
+	run(t, s, "insert into t values (-1, 0, 9)")
+	if got := run(t, s, "select id from first"); got != "-1" {
+		t.Fatal(got)
+	}
+}
+
 func TestAlterReleasesReaders(t *testing.T) {
 	s := open(t)
 	run(t, s, "create table t (id int primary key); insert into t values (1)")
 	run(t, s, "create materialized view v as select * from t")
-	if got := run(t, s, "alter table t add column x int"); !strings.Contains(got, `view "v" reads it`) {
-		t.Fatal(got)
-	}
 	subscribe := func(name string) *Subscription {
 		sub, err := s.e.Subscribe(name)
 		if err != nil {

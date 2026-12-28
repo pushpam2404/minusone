@@ -8,10 +8,8 @@ import (
 	"github.com/pushpam2404/minusone/internal/value"
 )
 
-// alter runs ALTER TABLE.
-//
-// shortcut: a table that a view reads is refused, because the view's memory holds
-// rows of the old shape. Rebuild the views here once dropping them is a burden.
+// alter runs ALTER TABLE. As in Postgres, a view keeps the columns it was created
+// with, and a column that a view uses cannot be dropped.
 func (w *Writer) alter(s *sql.AlterTable) (*Result, error) {
 	done := &Result{Tag: "ALTER TABLE"}
 	if s.IfExists && w.cat.lookup(s.Table) == nil {
@@ -21,14 +19,10 @@ func (w *Writer) alter(s *sql.AlterTable) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, v := range w.cat.views {
-		if slices.Contains(v.Plan.Reads, r.ID) {
-			return nil, sql.Errorf(sql.CodeDependent, "cannot alter %q because view %q reads it: drop the view and create it again afterwards", r.Name, v.Name)
-		}
-	}
 	if err := w.settle(); err != nil {
 		return nil, err
 	}
+	before := r
 	for _, a := range s.Actions {
 		if a.Add != nil {
 			r, err = w.addColumn(r, a)
@@ -39,7 +33,42 @@ func (w *Writer) alter(s *sql.AlterTable) (*Result, error) {
 			return nil, err
 		}
 	}
-	return done, nil
+	if r == before {
+		return done, nil
+	}
+	return done, w.propagate(map[uint32]flow.Delta{}, r.ID)
+}
+
+// rebuild computes a view again and returns what changed. That is mostly nothing,
+// but a column that is gone can have decided the order of equal rows in a window.
+func (w *Writer) rebuild(v *flow.Relation) (flow.Delta, error) {
+	contents := func() (flow.Delta, error) {
+		return (&flow.Source{Rel: v.ID, Counted: true}).Step(&flow.Ctx{Tx: w.tx, Init: true})
+	}
+	old, err := contents()
+	if err != nil {
+		return old, err
+	}
+	next := *v
+	if err := next.Replan(w.cat.lookup); err != nil {
+		return old, err
+	}
+	if err := w.wipe(v); err != nil {
+		return old, err
+	}
+	w.cat = w.cat.without(v)
+	if err := w.fill(&next); err != nil {
+		return old, err
+	}
+	d, err := contents()
+	for _, c := range old.Rows {
+		d.Rows = append(d.Rows, flow.Change{Row: c.Row, N: -c.N})
+	}
+	for _, e := range old.Errs {
+		d.Errs = append(d.Errs, flow.ErrChange{Err: e.Err, N: -e.N})
+	}
+	d.Rows = flow.Net(d.Rows)
+	return d, err
 }
 
 func (w *Writer) addColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation, error) {
@@ -66,6 +95,9 @@ func (w *Writer) addColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation,
 	if err != nil {
 		return nil, err
 	}
+	if next.Columns[len(r.Columns)].Added, err = nextID(w.tx); err != nil {
+		return nil, err
+	}
 	return &next, w.rewrite(r, &next, func(row value.Row) value.Row { return append(slices.Clone(row), v) })
 }
 
@@ -77,6 +109,11 @@ func (w *Writer) dropColumn(r *flow.Relation, a sql.AlterAction) (*flow.Relation
 			return r, nil
 		}
 		return nil, err
+	}
+	for _, v := range w.cat.views {
+		if v.Plan.Uses(r.ID, a.Drop) {
+			return nil, sql.Errorf(sql.CodeDependent, "cannot drop column %q of %q because view %q uses it", a.Drop, r.Name, v.Name)
+		}
 	}
 	if len(r.Columns) == 1 {
 		return nil, sql.Errorf(sql.CodeUnsupported, "a table without columns is not supported")
@@ -154,6 +191,6 @@ func (w *Writer) rewrite(r, next *flow.Relation, convert func(value.Row) value.R
 			}
 		}
 	}
-	delete(w.base, r.ID) // no view reads the table, and its subscribers are let go
+	delete(w.base, r.ID) // the views are rebuilt, and subscribers of the table are let go
 	return nil
 }
