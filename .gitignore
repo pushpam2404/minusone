@@ -1,0 +1,5 @@
+/minusone
+/bin/
+/data/
+*.test
+.DS_Store
