@@ -232,7 +232,7 @@ func (c *catalog) referenced(r *flow.Relation) bool {
 
 // enforce checks the foreign keys of everything the statement touched. Following
 // ON DELETE can touch more rows, which join the list.
-func (w *Writer) enforce() error {
+func (w *Writer) enforce(deletes bool) error {
 	for len(w.removed) > 0 {
 		t := w.removed[0]
 		w.removed = w.removed[1:]
@@ -245,7 +245,7 @@ func (w *Writer) enforce() error {
 		for _, child := range w.cat.all() {
 			for _, f := range child.References {
 				if f.Table == t.r.ID {
-					if err := w.orphans(t, child, f); err != nil {
+					if err := w.orphans(t, child, f, deletes); err != nil {
 						return err
 					}
 				}
@@ -277,13 +277,13 @@ func (w *Writer) enforce() error {
 }
 
 // orphans deals with the rows of child that refer to the removed row t.
-func (w *Writer) orphans(t touched, child *flow.Relation, f flow.Reference) error {
+func (w *Writer) orphans(t touched, child *flow.Relation, f flow.Reference, deletes bool) error {
 	columns := strings.TrimPrefix(t.key, flow.TablePrefix(t.r.ID))
 	keys, err := w.indexed(child, f.Index, columns)
 	if err != nil || len(keys) == 0 {
 		return err
 	}
-	if f.OnDelete == "" {
+	if f.OnDelete == "" || !deletes {
 		return sql.Errorf(sql.CodeForeignKey, "update or delete on table %q violates a foreign key: rows of %q still refer to it", t.r.Name, child.Name)
 	}
 	for _, key := range keys {

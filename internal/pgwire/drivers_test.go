@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +41,25 @@ func TestDrivers(t *testing.T) {
 				t.Fatalf("%v\n%s", err, out)
 			}
 		})
+	}
+}
+
+// psql.txt was read against the output of the same script on Postgres 17. Only
+// the names of constraints differ.
+func TestPsql(t *testing.T) {
+	if out, _ := exec.Command("psql", "--version").Output(); !strings.Contains(string(out), " 17.") {
+		t.Skip("needs psql 17, whose questions are the ones answered")
+	}
+	addr := start(t, Options{})
+	got, err := exec.Command("psql", "-Xq", "postgres://app@"+addr+"/minusone", "-f", "testdata/psql.sql").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, got)
+	}
+	want, err := os.ReadFile("testdata/psql.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("got\n%s", got)
 	}
 }

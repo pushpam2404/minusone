@@ -173,12 +173,30 @@ func TestProtocol(t *testing.T) {
 
 	c.query("insert into t values (9, $1)", "E 42P02", "Z I")
 
+	// A pipeline is one transaction: its error undoes what came before it.
+	pipeline := func(stmts ...string) {
+		for _, s := range stmts {
+			c.send('P', buffer{}.str("").str(s).int16(0))
+			c.send('B', buffer{}.str("").str("").int16(0).int16(0).int16(0))
+			c.send('E', buffer{}.str("").int32(0))
+		}
+		c.send('S', nil)
+	}
+	pipeline("insert into t values (4, 'd')", "insert into t values (1, 'again')", "insert into t values (5, 'e')")
+	c.expect('Z', "1", "2", "C INSERT 0 1", "1", "2", "E 23505", "Z I")
+	pipeline("insert into t values (4, 'd')", "delete from t where id = 4")
+	c.expect('Z', "1", "2", "C INSERT 0 1", "1", "2", "C DELETE 1", "Z I")
+	pipeline("insert into t values (4, 'd')", "begin")
+	c.expect('Z', "1", "2", "C INSERT 0 1", "1", "2", "C BEGIN", "Z T")
+	pipeline("insert into t values (5, 'e')", "rollback", "select count(*) from t")
+	c.expect('Z', "1", "2", "C INSERT 0 1", "1", "2", "C ROLLBACK", "1", "2", "D 2", "C SELECT 1", "Z I")
+
 	// Subscribe: current rows, then commits, until cancelled.
 	s := login(t, addr)
 	s.send('Q', buffer{}.str("subscribe t"))
 	s.expect('H', "H")
-	s.expect('d', "d 2\t+1\t1\ta\n")
-	s.expect('d', "d 2\t+1\t2\t\\N\n")
+	s.expect('d', "d 3\t+1\t1\ta\n")
+	s.expect('d', "d 3\t+1\t2\t\\N\n")
 	c.query("delete from t where id = 1", "C DELETE 1", "Z I")
 	got := s.until('d')[0]
 	if !strings.HasSuffix(got, "\t-1\t1\ta\n") {
@@ -195,7 +213,7 @@ func TestProtocol(t *testing.T) {
 	x.send('B', buffer{}.str("").str("").int16(0).int16(0).int16(0))
 	x.send('E', buffer{}.str("").int32(0))
 	x.send('S', nil)
-	x.expect('d', "1", "2", "H", "d 3\t+1\t2\t\\N\n")
+	x.expect('d', "1", "2", "H", "d 4\t+1\t2\t\\N\n")
 	dial(t, addr).raw(append(buffer{}.int32(16).int32(cancelRequest), x.key...))
 	x.expect('Z', "E 57014", "Z I")
 

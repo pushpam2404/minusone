@@ -20,6 +20,8 @@ const databaseName, schemaName = "minusone", "public"
 
 var (
 	namePattern  = regexp.MustCompile(`c\.relname OPERATOR\(pg_catalog\.~\) '\^\((.*)\)\$' COLLATE`)
+	spacePattern = regexp.MustCompile(`n\.nspname OPERATOR\(pg_catalog\.~\) '\^\((.*)\)\$' COLLATE`)
+	headingName  = regexp.MustCompile(`as "([^"]+)"`)
 	likePattern  = regexp.MustCompile(`\(c\.relname\) LIKE E?'([^']*)%'`)
 	relationKind = regexp.MustCompile(`c\.relkind IN \(([^)]*)\)`)
 	oidPattern   = regexp.MustCompile(`'(\d+)'`)
@@ -107,9 +109,9 @@ func (c *conn) psqlQuery(q string) *engine.Result {
 	// Any tab completion: an error would abort the user's open transaction.
 	case has("pg_catalog.", "LIKE ", "LIMIT 1000"):
 		return c.completions(q)
-	case has(`as "Schema"`, `as "Type"`, "FROM pg_catalog.pg_class c") && !has(`"Size"`) && !has("n.nspname OPERATOR"):
+	case has(`as "Schema"`, `as "Type"`, "FROM pg_catalog.pg_class c"):
 		return c.list(q)
-	case has("SELECT c.oid,", "n.nspname,", "FROM pg_catalog.pg_class c") && !has("n.nspname OPERATOR"):
+	case has("SELECT c.oid,", "n.nspname,", "FROM pg_catalog.pg_class c"):
 		var rows []value.Row
 		for _, r := range c.matching(q) {
 			rows = append(rows, texts(itoa(int(r.ID)), schemaName, r.Name))
@@ -123,7 +125,7 @@ func (c *conn) psqlQuery(q string) *engine.Result {
 	}
 	// What psql also asks about a table and this database never has.
 	for _, never := range []string{
-		"FROM pg_catalog.pg_policy", "FROM pg_catalog.pg_statistic_ext", "FROM pg_catalog.pg_publication",
+		"FROM pg_catalog.pg_policy", "FROM pg_catalog.pg_trigger t", "FROM pg_catalog.pg_statistic_ext", "FROM pg_catalog.pg_publication",
 		"pg_catalog.pg_inherits", "FROM pg_catalog.pg_rewrite",
 	} {
 		if has(never) {
@@ -131,29 +133,35 @@ func (c *conn) psqlQuery(q string) *engine.Result {
 		}
 	}
 	id, _ := strconv.Atoi(m[1])
-	rels := c.srv.e.Relations()
+	rels := c.sess.Relations()
 	i := slices.IndexFunc(rels, func(r *flow.Relation) bool { return int(r.ID) == id })
 	if i < 0 {
 		return nil
 	}
-	return describeRelation(q, rels[i])
+	return describeRelation(q, rels[i], rels)
 }
 
 // matching returns the relations whose names fit the pattern psql made of the
 // argument of \d, or all of them when there is none.
 func (c *conn) matching(q string) []*flow.Relation {
-	rels := slices.SortedFunc(slices.Values(c.srv.e.Relations()), func(a, b *flow.Relation) int {
+	rels := slices.SortedFunc(slices.Values(c.sess.Relations()), func(a, b *flow.Relation) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-	m := namePattern.FindStringSubmatch(q)
-	if m == nil {
-		return rels
-	}
-	re, err := regexp.Compile("^(" + m[1] + ")$")
-	if err != nil {
+	if !fits(spacePattern, q, schemaName) {
 		return nil
 	}
-	return slices.DeleteFunc(rels, func(r *flow.Relation) bool { return !re.MatchString(r.Name) })
+	return slices.DeleteFunc(rels, func(r *flow.Relation) bool { return !fits(namePattern, q, r.Name) })
+}
+
+// fits tells whether name matches the pattern that q has at the place found by
+// where. A query without one takes every name.
+func fits(where *regexp.Regexp, q, name string) bool {
+	m := where.FindStringSubmatch(q)
+	if m == nil {
+		return true
+	}
+	re, err := regexp.Compile("^(" + m[1] + ")$")
+	return err == nil && re.MatchString(name)
 }
 
 // kind is the letter pg_class.relkind would hold.
@@ -169,8 +177,12 @@ func wanted(q string, r *flow.Relation) bool {
 	return m == nil || strings.Contains(m[1], "'"+kind(r)+"'")
 }
 
-// list answers \d, \dt, \dv and \dm.
+// list answers \d, \dt, \dv and \dm, and the longer forms with a +.
 func (c *conn) list(q string) *engine.Result {
+	var names []string
+	for _, m := range headingName.FindAllStringSubmatch(q, -1) {
+		names = append(names, m[1])
+	}
 	var rows []value.Row
 	for _, r := range c.matching(q) {
 		if !wanted(q, r) {
@@ -180,9 +192,17 @@ func (c *conn) list(q string) *engine.Result {
 		if r.IsView() {
 			what = "materialized view"
 		}
-		rows = append(rows, texts(schemaName, r.Name, what, c.user))
+		about := map[string]string{
+			"Schema": schemaName, "Name": r.Name, "Type": what, "Owner": c.user,
+			"Persistence": "permanent", "Access method": "heap",
+		}
+		row := make([]string, len(names))
+		for i, name := range names {
+			row[i] = about[name]
+		}
+		rows = append(rows, texts(row...))
 	}
-	return table([]string{"Schema", "Name", "Type", "Owner"}, rows...)
+	return table(names, rows...)
 }
 
 func (c *conn) completions(q string) *engine.Result {
@@ -196,62 +216,4 @@ func (c *conn) completions(q string) *engine.Result {
 		}
 	}
 	return table([]string{"relname", "nspname"}, rows...)
-}
-
-// describeRelation answers the queries behind \d name about one relation.
-func describeRelation(q string, r *flow.Relation) *engine.Result {
-	no := value.OfText("f")
-	yesNo := func(b bool) value.Value {
-		if b {
-			return value.OfText("t")
-		}
-		return no
-	}
-	switch {
-	case strings.Contains(q, "SELECT c.relchecks"):
-		return table([]string{"relchecks", "relkind", "relhasindex", "relhasrules", "relhastriggers",
-			"relrowsecurity", "relforcerowsecurity", "relhasoids", "relispartition", "reloptions",
-			"reltablespace", "reloftype", "relpersistence", "relreplident", "amname"},
-			value.Row{value.OfText("0"), value.OfText(kind(r)), yesNo(!r.IsView()), no, no,
-				no, no, no, no, value.OfText(""),
-				value.OfText("0"), value.OfText(""), value.OfText("p"), value.OfText("d"), value.OfText("heap")})
-	case strings.Contains(q, "FROM pg_catalog.pg_attribute a"):
-		names := []string{"attname", "format_type", "default", "attnotnull", "attcollation", "attidentity", "attgenerated"}
-		if strings.Contains(q, "a.attstorage") {
-			names = append(names, "attstorage", "attcompression", "attstattarget", "description")
-		}
-		var rows []value.Row
-		for i, col := range r.Columns {
-			row := make(value.Row, len(names)) // NULL unless set below
-			row[0], row[1] = value.OfText(col.Name), value.OfText(col.Type.String())
-			row[3] = yesNo(col.NotNull || slices.Contains(r.Key, i))
-			row[5], row[6] = value.OfText(""), value.OfText("")
-			if len(names) > 7 {
-				storage := "p"
-				if col.Type.Kind == value.Text || col.Type.Kind == value.Numeric {
-					storage = "x"
-				}
-				row[7], row[8] = value.OfText(storage), value.OfText("")
-			}
-			rows = append(rows, row)
-		}
-		return table(names, rows...)
-	case strings.Contains(q, "pg_catalog.pg_index i"):
-		names := []string{"relname", "indisprimary", "indisunique", "indisclustered", "indisvalid", "indexdef",
-			"constraintdef", "contype", "condeferrable", "condeferred", "indisreplident", "reltablespace"}
-		if r.IsView() {
-			return table(names)
-		}
-		key := make([]string, len(r.Key))
-		for i, k := range r.Key {
-			key[i] = r.Columns[k].Name
-		}
-		index, on := r.Name+"_pkey", "("+strings.Join(key, ", ")+")"
-		return table(names, texts(index, "t", "t", "f", "t",
-			"CREATE UNIQUE INDEX "+index+" ON "+schemaName+"."+r.Name+" USING btree "+on,
-			"PRIMARY KEY "+on, "p", "f", "f", "f", "0"))
-	case strings.Contains(q, "pg_get_viewdef"):
-		return table([]string{"pg_get_viewdef"}, texts(r.Text))
-	}
-	return nil
 }

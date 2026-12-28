@@ -102,11 +102,11 @@ func (s *Session) exec(stmt sql.Statement) (*Result, error) {
 func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 	switch stmt := stmt.(type) {
 	case *sql.Insert:
-		return w.dml(func() (*Result, error) { return w.insert(stmt) })
+		return w.dml(false, func() (*Result, error) { return w.insert(stmt) })
 	case *sql.Update:
-		return w.dml(func() (*Result, error) { return w.update(stmt) })
+		return w.dml(false, func() (*Result, error) { return w.update(stmt) })
 	case *sql.Delete:
-		return w.dml(func() (*Result, error) { return w.delete(stmt) })
+		return w.dml(true, func() (*Result, error) { return w.delete(stmt) })
 	case *sql.CreateTable:
 		return &Result{Tag: "CREATE TABLE"}, w.CreateTable(stmt, "")
 	case *sql.CreateView:
@@ -121,11 +121,12 @@ func (w *Writer) Exec(stmt sql.Statement) (*Result, error) {
 }
 
 // dml runs one statement and then checks the foreign keys it may have broken.
-func (w *Writer) dml(run func() (*Result, error)) (*Result, error) {
+// Only DELETE follows ON DELETE: a key that an UPDATE takes away is an error.
+func (w *Writer) dml(deletes bool, run func() (*Result, error)) (*Result, error) {
 	w.added, w.removed = nil, nil
 	r, err := run()
 	if err == nil {
-		err = w.enforce()
+		err = w.enforce(deletes)
 	}
 	return r, err
 }

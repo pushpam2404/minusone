@@ -1,0 +1,72 @@
+                 Table "public.p"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ id     | integer |           | not null | 
+ name   | text    |           |          | 
+ n      | integer |           |          | 7
+Indexes:
+    "p_pkey" PRIMARY KEY, btree (id)
+    "p_name_key" UNIQUE CONSTRAINT, btree (name)
+Check constraints:
+    "p_check" CHECK (n > 0)
+Referenced by:
+    TABLE "c" CONSTRAINT "c_p_fkey" FOREIGN KEY (p) REFERENCES p(id) ON DELETE CASCADE
+    TABLE "c" CONSTRAINT "c_q_fkey" FOREIGN KEY (q) REFERENCES p(id) ON DELETE SET NULL
+
+                 Table "public.c"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ id     | integer |           | not null | 
+ p      | integer |           |          | 
+ q      | integer |           |          | 
+Indexes:
+    "c_pkey" PRIMARY KEY, btree (id)
+Foreign-key constraints:
+    "c_p_fkey" FOREIGN KEY (p) REFERENCES p(id) ON DELETE CASCADE
+    "c_q_fkey" FOREIGN KEY (q) REFERENCES p(id) ON DELETE SET NULL
+Referenced by:
+    TABLE "g" CONSTRAINT "g_c_fkey" FOREIGN KEY (c) REFERENCES c(id)
+
+                                            Table "public.g"
+ Column |  Type   | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+--------+---------+-----------+----------+---------+----------+-------------+--------------+-------------
+ c      | integer |           |          |         | plain    |             |              | 
+ note   | text    |           |          | 'a'     | extended |             |              | 
+Foreign-key constraints:
+    "g_c_fkey" FOREIGN KEY (c) REFERENCES c(id)
+Access method: heap
+
+                                List of relations
+ Schema | Name | Type  | Owner | Persistence | Access method | Size | Description 
+--------+------+-------+-------+-------------+---------------+------+-------------
+ public | c    | table | app   | permanent   | heap          |      | 
+ public | g    | table | app   | permanent   | heap          |      | 
+ public | p    | table | app   | permanent   | heap          |      | 
+(3 rows)
+
+                                     Materialized view "public.mv"
+ Column |  Type  | Collation | Nullable | Default | Storage | Compression | Stats target | Description 
+--------+--------+-----------+----------+---------+---------+-------------+--------------+-------------
+ n      | bigint |           |          |         | plain   |             |              | 
+View definition:
+select count(*) as n from p
+Access method: heap
+
+      List of relations
+ Schema | Name | Type | Owner 
+--------+------+------+-------
+(0 rows)
+
+               Table "public.fresh"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ id     | integer |           | not null | 
+Indexes:
+    "fresh_pkey" PRIMARY KEY, btree (id)
+
+       List of relations
+ Schema | Name  | Type  | Owner 
+--------+-------+-------+-------
+ public | fresh | table | app
+(1 row)
+

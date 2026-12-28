@@ -27,7 +27,7 @@ type conn struct {
 	in      chan message // filled by read, closed when the client stops
 	readErr error        // set before in is closed
 	quit    chan struct{}
-	pending []message // taken off in while a subscription was streaming
+	pending []message // taken off in too early, by a subscription or by peek
 	gone    bool
 
 	user        string
@@ -37,6 +37,7 @@ type conn struct {
 	stmts    map[string]*prepared
 	portals  map[string]*portal
 	skipping bool // after an extended protocol error, until Sync
+	implicit bool // the open transaction is a pipeline's and ends at its Sync
 }
 
 // read runs on its own goroutine so that a streaming subscription notices a
@@ -65,6 +66,16 @@ func (c *conn) next() (message, bool) {
 	}
 	m, ok := <-c.in
 	return m, ok
+}
+
+// peek waits for the next message and leaves it there. 0 is the end.
+func (c *conn) peek() byte {
+	m, ok := c.next()
+	if !ok {
+		return 0
+	}
+	c.pending = slices.Insert(c.pending, 0, m)
+	return m.kind
 }
 
 func (c *conn) serve() {
@@ -101,6 +112,9 @@ func (c *conn) serve() {
 			c.w.Flush()
 		case 'S':
 			c.skipping = false
+			if err := c.endPipeline(); err != nil {
+				c.fail(err)
+			}
 			if c.sess.Status() == 'I' {
 				clear(c.portals)
 			}
@@ -125,7 +139,11 @@ func (c *conn) simple(d *decoder) {
 	src := d.str()
 	clear(c.portals)
 	delete(c.stmts, "")
-	if err := c.script(d, src); err != nil {
+	err := c.endPipeline()
+	if err == nil {
+		err = c.script(d, src)
+	}
+	if err != nil {
 		c.fail(err)
 	}
 	c.ready()

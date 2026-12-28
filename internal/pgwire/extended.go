@@ -245,6 +245,9 @@ func (c *conn) execute(d *decoder) error {
 		return c.subscribe(sub.Name)
 	}
 	if p.result == nil {
+		if err := c.startPipeline(p.stmt); err != nil {
+			return err
+		}
 		if p.result, err = c.sess.Exec(p.stmt); err != nil {
 			return err
 		}
@@ -268,6 +271,32 @@ func (c *conn) execute(d *decoder) error {
 	}
 	c.send('C', buffer{}.str(res.Tag))
 	return nil
+}
+
+// startPipeline makes the statements a client sends before one Sync a single
+// transaction, as Postgres does. A statement with its own Sync commits by itself.
+func (c *conn) startPipeline(st sql.Statement) error {
+	switch st.(type) {
+	case *sql.Begin, *sql.Commit, *sql.Rollback:
+		c.implicit = false
+		return nil
+	}
+	if c.sess.Status() != 'I' || c.peek() == 'S' {
+		return nil
+	}
+	_, err := c.sess.Exec(&sql.Begin{})
+	c.implicit = err == nil
+	return err
+}
+
+// endPipeline commits what startPipeline began, or rolls it back if it failed.
+func (c *conn) endPipeline() error {
+	if !c.implicit {
+		return nil
+	}
+	c.implicit = false
+	_, err := c.sess.Exec(&sql.Commit{})
+	return err
 }
 
 func (c *conn) closeNamed(d *decoder) error {
