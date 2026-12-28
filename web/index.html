@@ -15,42 +15,48 @@
 </header>
 
 <main>
-  <section class="intro ram">
-    <h1>Pull the plug on this database</h1>
-    <p>It is a SQL engine I wrote in Go, compiled to run in this page. A canteen is taking orders below, and the board of best sellers is a view that is adjusted with every order instead of being computed again.</p>
-  </section>
-
-  <section class="bench" aria-label="The running database">
-    <div class="panel ram" id="orders-panel">
-      <h2>orders <small>table</small></h2>
-      <table id="orders"><thead></thead><tbody></tbody></table>
-      <p class="foot" id="orders-foot"></p>
+  <section class="stage" aria-label="The database and its disk">
+    <div class="say">
+      <div class="lit ram">
+        <h1>Pull the plug on this database</h1>
+        <p>I wrote it in Go, and it is running in this page. Cut its power while it writes.</p>
+      </div>
+      <p class="dark" id="dark" aria-hidden="true"></p>
     </div>
-    <div class="panel ram" id="changes-panel">
-      <h2>What moves between them</h2>
-      <ol id="changes" aria-live="off"></ol>
-      <p class="foot">An update is the old row at −1 and the new row at +1</p>
+    <div class="drive">
+      <canvas id="platter" role="img" aria-label="The disk, drawn as a spinning platter. Each mark is 64 bytes of a file."></canvas>
+      <button id="power" type="button" disabled>Loading</button>
     </div>
-    <div class="panel ram" id="board-panel">
-      <h2>board <small>view</small></h2>
-      <table id="board"><thead></thead><tbody></tbody></table>
-      <p class="foot" id="board-foot"></p>
-    </div>
-  </section>
-
-  <section class="disk" aria-label="The disk">
-    <div class="disk-head">
-      <h2>The disk <small>each square is 128 bytes</small></h2>
+    <div class="told">
+      <p id="status" role="status">1.8 MB of WebAssembly on its way</p>
+      <ul id="files" aria-label="Files on the disk"></ul>
       <ul class="legend">
         <li><i class="q s"></i>synced</li>
         <li><i class="q u"></i>written, not synced</li>
         <li><i class="q z"></i>lost</li>
+        <li>a mark is 64 bytes</li>
       </ul>
     </div>
-    <div id="files"></div>
-    <div class="plug">
-      <button id="power" type="button" disabled>Loading the engine</button>
-      <p id="status" role="status">1.8 MB of WebAssembly on its way</p>
+  </section>
+
+  <section class="flow ram" aria-label="The running database">
+    <div class="panel" id="orders-panel">
+      <h2>orders <small>table</small></h2>
+      <table id="orders"><thead></thead><tbody></tbody></table>
+      <p class="foot" id="orders-foot"></p>
+    </div>
+    <div class="panel" id="changes-panel">
+      <h2>What moves between them</h2>
+      <ol id="changes" aria-live="off"></ol>
+      <p class="foot">An update is the old row at −1 and the new row at +1</p>
+    </div>
+    <div class="panel" id="board-panel">
+      <h2>board <small>view</small></h2>
+      <table id="board">
+        <thead><tr><th>item</th><th class="num">sold</th><th class="num">revenue</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="foot">Best sellers in a canteen, adjusted by every paid order</p>
     </div>
   </section>
 

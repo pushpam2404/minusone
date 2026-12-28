@@ -1,3 +1,5 @@
+import { createPlatter } from "./platter.js";
+
 const $ = (id) => document.getElementById(id);
 const pick = (xs) => xs[Math.floor(Math.random() * xs.length)];
 
@@ -15,6 +17,9 @@ create materialized view board as
   from orders o join items i on i.id = o.item
   where o.paid group by i.name;`;
 
+const platter = createPlatter($("platter"));
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+
 let db;
 let nextOrder = 1;
 let open = []; // orders that can still change: [id, paid]
@@ -22,7 +27,7 @@ let cuts = 0;
 let paused = false;
 let on = false;
 let cutting = false;
-let shown = new Map(); // file name -> pieces drawn last
+let given = new Map(); // file name -> pieces the disk held when the power went
 
 function newOrder() {
   const id = nextOrder++;
@@ -75,13 +80,42 @@ function fill(table, columns, rows, touched = new Set()) {
 
 function drawTables(changes = {}) {
   const touched = (name) => new Set((changes[name] ?? []).filter((c) => c.n > 0).map((c) => c.row[0]));
-  const orders = db.exec("select o.id, i.name as item, o.qty, o.paid from orders o join items i on i.id = o.item order by o.id desc limit 8");
+  const orders = db.exec("select o.id, i.name as item, o.qty, o.paid from orders o join items i on i.id = o.item order by o.id desc limit 12");
   fill($("orders"), ["id", "item", "qty", "paid"], orders.rows.map((r) => [r[0], r[1], r[2], r[3] === "t" ? "yes" : "no"]), touched("orders"));
-  const board = db.exec("select item, sold, revenue from board order by revenue desc, item");
-  fill($("board"), board.columns, board.rows, touched("board"));
+  drawBoard(db.exec("select item, sold, revenue from board order by revenue desc, item").rows, touched("board"));
   const { rows: [[count]] } = db.exec("select count(*) from orders");
   $("orders-foot").textContent = `The latest of ${count}`;
-  $("board-foot").textContent = "Paid orders, best sellers first";
+}
+
+// Rows are kept by item, so a dish that overtakes another one moves there.
+function drawBoard(rows, touched) {
+  const body = $("board").tBodies[0];
+  const known = new Map([...body.rows].map((tr) => [tr.dataset.item, tr]));
+  const from = new Map([...body.rows].map((tr) => [tr.dataset.item, tr.offsetTop]));
+  const top = Number(rows[0]?.[2] ?? 1);
+  body.replaceChildren(...rows.map(([item, sold, revenue]) => {
+    const tr = known.get(item) ?? boardRow(item);
+    tr.cells[1].textContent = sold;
+    tr.cells[2].textContent = revenue;
+    tr.style.setProperty("--share", Number(revenue) / top);
+    return tr;
+  }));
+  if (still.matches) return;
+  for (const tr of body.rows) {
+    const moved = (from.get(tr.dataset.item) ?? tr.offsetTop) - tr.offsetTop;
+    if (moved) tr.animate([{ transform: `translateY(${moved}px)` }, { transform: "none" }], { duration: 420, easing: "cubic-bezier(.2,.7,.2,1)" });
+    if (touched.has(tr.dataset.item)) {
+      const { color } = getComputedStyle(tr);
+      tr.animate([{ color: "var(--plus)" }, { color }], { duration: 1100, easing: "ease-out" });
+    }
+  }
+}
+
+function boardRow(item) {
+  const tr = document.createElement("tr");
+  tr.dataset.item = item;
+  tr.append(cell(item), cell("", true), cell("", true));
+  return tr;
 }
 
 function drawChanges(changes) {
@@ -103,41 +137,29 @@ function drawChanges(changes) {
     li.append(weight, where, row);
     feed.prepend(li);
   }
-  while (feed.children.length > 9) feed.lastChild.remove();
+  while (feed.children.length > 12) feed.lastChild.remove();
 }
 
 const LABELS = { log: "log", run: "run file" };
 
+function label(name) {
+  const [stem, kind] = name.split(".");
+  return LABELS[kind] ? `${LABELS[kind]} ${Number(stem)}` : name.toLowerCase();
+}
+
 function drawDisk(files) {
-  const before = shown;
-  shown = new Map();
-  $("files").replaceChildren(...files.map((f) => {
-    shown.set(f.name, f.pieces);
-    const old = before.get(f.name) ?? "";
-    const row = document.createElement("div");
-    row.className = "file";
+  // While the power is off, what the disk was given but did not keep stays visible as lost.
+  const seen = files.map((f) => ({ ...f, pieces: on ? f.pieces : f.pieces + "z".repeat(Math.max(0, (given.get(f.name)?.length ?? 0) - f.pieces.length)) }));
+  platter.show(seen);
+  $("files").replaceChildren(...seen.map((f) => {
+    const li = document.createElement("li");
     const name = document.createElement("span");
-    const [stem, kind] = f.name.split(".");
-    name.textContent = LABELS[kind] ? `${LABELS[kind]} ${Number(stem)}` : f.name.toLowerCase();
+    name.textContent = label(f.name);
     const size = document.createElement("span");
-    size.className = "size";
     size.textContent = f.size < 1024 ? `${f.size} B` : `${(f.size / 1024).toFixed(1)} KB`;
-    const sectors = document.createElement("div");
-    sectors.className = "sectors";
-    [...f.pieces].forEach((s, i) => {
-      const q = document.createElement("i");
-      q.className = `q ${s}${old[i] === s ? "" : " new"}`;
-      sectors.append(q);
-    });
-    if (!on) { // what the disk had been given but did not keep
-      for (let i = f.pieces.length; i < old.length; i++) {
-        const q = document.createElement("i");
-        q.className = "q z";
-        sectors.append(q);
-      }
-    }
-    row.append(name, size, sectors);
-    return row;
+    li.append(name, size);
+    li.addEventListener("pointerenter", () => platter.pick(f.name));
+    return li;
   }));
 }
 
@@ -168,9 +190,13 @@ function cutPower() {
   const during = readable(result.io.at(-1));
   on = false;
   document.body.classList.add("off");
-  drawDisk(db.disk());
+  platter.power(false);
+  const files = db.disk();
+  given = new Map(files.map((f) => [f.name, f.pieces]));
+  drawDisk(files);
   $("power").textContent = "Power on";
-  $("status").textContent = `Power went out during “${during}”. Memory is gone. This is what the disk was given.`;
+  $("dark").textContent = "Memory is gone. Only the disk is left.";
+  $("status").textContent = `The power went during “${during}”. The amber marks were written but never synced, so they may not survive.`;
   cutting = false;
 }
 
@@ -178,25 +204,27 @@ const wait = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
 async function restorePower() {
   $("power").disabled = true;
-  const given = db.disk();
+  $("power").textContent = "Checking";
+  const held = db.disk();
   const kept = db.powerOn();
-  const lost = forgotten(given, kept);
+  const lost = forgotten(held, kept);
   drawDisk(kept);
-  $("status").textContent = "This is what the disk kept. Reading the log and checking every view.";
+  $("dark").textContent = "This is what the disk kept.";
+  $("status").textContent = "Reading the log and checking every view";
   await wait(1400);
   const report = db.recover();
   cuts++;
   on = true;
   document.body.classList.remove("off");
+  platter.power(true);
   $("power").disabled = false;
   $("power").textContent = "Cut the power";
   logCut(report, lost);
-  shown = new Map();
   resumeOrders();
   drawTables();
   $("changes").replaceChildren();
   drawDisk(db.disk());
-  $("status").textContent = report.error ?? "Back, and nothing confirmed is missing. Try again: it lands somewhere else each time.";
+  $("status").textContent = report.error ?? `All ${report.confirmed} confirmed statements are back. Try again, it lands somewhere else each time.`;
 }
 
 // After a crash the page asks the database what it still has.
@@ -264,6 +292,7 @@ function wire() {
     $("sql").value = b.dataset.sql;
     runSql();
   }));
+  $("files").addEventListener("pointerleave", () => platter.pick(null));
   $("pause").addEventListener("click", () => {
     paused = !paused;
     $("pause").textContent = paused ? "Resume the orders" : "Pause the orders";
@@ -275,12 +304,13 @@ function begin() {
   db = globalThis.minusone;
   db.start(Math.floor(Math.random() * 2 ** 31));
   on = true;
+  platter.power(true);
   db.exec(SETUP);
   for (let i = 0; i < 40; i++) step(newOrder());
   wire();
   document.querySelectorAll("button:disabled").forEach((b) => { b.disabled = false; });
   $("power").textContent = "Cut the power";
-  $("status").textContent = "It goes out in the middle of a write to the disk, not at a polite moment";
+  $("status").textContent = "It goes out in the middle of a write, not at a polite moment";
   setInterval(() => {
     if (on && !paused && !document.hidden) step(randomStatement());
   }, 900);

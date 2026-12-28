@@ -251,7 +251,7 @@ func (l *lab) changes() map[string]any {
 
 func (l *lab) inspect() any {
 	var out []any
-	for _, f := range l.disk.Inspect(128) {
+	for _, f := range l.disk.Inspect(64) {
 		out = append(out, map[string]any{"name": f.Name, "size": f.Size, "pieces": f.Pieces})
 	}
 	return out
