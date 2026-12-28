@@ -5,8 +5,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
-	"io"
 	"log"
 	"net"
 	"runtime/debug"
@@ -28,9 +28,19 @@ const (
 	startupLimit = 10 * time.Second
 )
 
+// Options are the ways a server can be restricted. The zero value trusts every
+// client, in plain text, up to 100 at once.
+type Options struct {
+	Password       string      // if set, clients must log in with it (SCRAM-SHA-256)
+	TLS            *tls.Config // if set, clients that ask for TLS get it
+	MaxConnections int
+}
+
 type server struct {
-	e    *engine.Engine
-	stop context.CancelFunc
+	e     *engine.Engine
+	stop  context.CancelFunc
+	opts  Options
+	scram *scram // nil without a password
 
 	mu      sync.Mutex
 	conns   map[uint32]*conn
@@ -41,10 +51,20 @@ type server struct {
 // Serve answers clients on l until ctx ends, which returns nil, or until the
 // store stops after an I/O error, which returns that error. It closes l, and
 // returns only when no connection is using the engine.
-func Serve(ctx context.Context, l net.Listener, e *engine.Engine) error {
+func Serve(ctx context.Context, l net.Listener, e *engine.Engine, opts Options) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	s := &server{e: e, stop: stop, conns: map[uint32]*conn{}}
+	if opts.MaxConnections <= 0 {
+		opts.MaxConnections = 100
+	}
+	s := &server{e: e, stop: stop, opts: opts, conns: map[uint32]*conn{}}
+	if opts.Password != "" {
+		var err error
+		if s.scram, err = newScram(opts.Password); err != nil {
+			l.Close()
+			return err
+		}
+	}
 	defer context.AfterFunc(ctx, func() { l.Close() })()
 
 	var wg sync.WaitGroup
@@ -90,7 +110,6 @@ func (s *server) probe() {
 }
 
 func (s *server) handle(ctx context.Context, nc net.Conn) {
-	defer nc.Close()
 	defer context.AfterFunc(ctx, func() { nc.Close() })()
 
 	c := &conn{
@@ -98,6 +117,8 @@ func (s *server) handle(ctx context.Context, nc net.Conn) {
 		in: make(chan message, 16), quit: make(chan struct{}), cancel: make(chan struct{}, 1),
 		stmts: map[string]*prepared{}, portals: map[string]*portal{},
 	}
+	// c.nc, not nc: after a TLS upgrade closing it says goodbye properly.
+	defer func() { c.nc.Close() }()
 	defer close(c.quit)
 	defer func() {
 		if p := recover(); p != nil {
@@ -107,26 +128,31 @@ func (s *server) handle(ctx context.Context, nc net.Conn) {
 		}
 	}()
 
+	defer s.unregister(c)
 	nc.SetDeadline(time.Now().Add(startupLimit))
 	if !c.startup() {
 		return
 	}
 	nc.SetDeadline(time.Time{})
-	defer s.unregister(c)
 	c.sess = s.e.Session()
 	go c.read()
 	c.serve()
 }
 
-func (s *server) register(c *conn) {
+// register reports false when the server is full.
+func (s *server) register(c *conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.conns) >= s.opts.MaxConnections {
+		return false
+	}
 	s.nextPID++
 	c.pid = s.nextPID
 	var b [4]byte
 	rand.Read(b[:])
 	c.secret = binary.BigEndian.Uint32(b[:])
 	s.conns[c.pid] = c
+	return true
 }
 
 func (s *server) unregister(c *conn) {
@@ -144,73 +170,4 @@ func (s *server) cancelConn(pid, secret uint32) {
 		default:
 		}
 	}
-}
-
-// startup reports whether the client is now logged in. Anyone who can reach the
-// port is trusted.
-func (c *conn) startup() bool {
-	// A client may ask for SSL and then GSS before it gives up on encryption.
-	for range 3 {
-		var head [8]byte
-		if _, err := io.ReadFull(c.r, head[:]); err != nil {
-			return false
-		}
-		size := binary.BigEndian.Uint32(head[:])
-		code := binary.BigEndian.Uint32(head[4:])
-		if size < 8 || size > maxStartup {
-			return false
-		}
-		body := make([]byte, size-8)
-		if _, err := io.ReadFull(c.r, body); err != nil {
-			return false
-		}
-		switch {
-		case code == sslRequest || code == gssRequest:
-			c.w.WriteByte('N')
-			if c.w.Flush() != nil {
-				return false
-			}
-		case code == cancelRequest:
-			if len(body) == 8 {
-				c.srv.cancelConn(binary.BigEndian.Uint32(body), binary.BigEndian.Uint32(body[4:]))
-			}
-			return false
-		case code>>16 != 3:
-			c.sendError("FATAL", sql.Errorf(sql.CodeUnsupported, "unsupported protocol version"))
-			c.w.Flush()
-			return false
-		default:
-			return c.welcome(code, body)
-		}
-	}
-	return false
-}
-
-func (c *conn) welcome(version uint32, body []byte) bool {
-	var unknown []string
-	fields := strings.Split(string(body), "\x00")
-	for i := 0; i+1 < len(fields); i += 2 {
-		if strings.HasPrefix(fields[i], "_pq_.") {
-			unknown = append(unknown, fields[i])
-		}
-	}
-	if version != protocol3 || len(unknown) > 0 {
-		m := buffer{}.int32(protocol3).int32(len(unknown))
-		for _, name := range unknown {
-			m = m.str(name)
-		}
-		c.send('v', m)
-	}
-	c.srv.register(c)
-	c.send('R', buffer{}.int32(0))
-	for _, p := range [][2]string{
-		{"server_version", "17.0"}, {"server_encoding", "UTF8"}, {"client_encoding", "UTF8"},
-		{"DateStyle", "ISO, MDY"}, {"TimeZone", "UTC"},
-		{"integer_datetimes", "on"}, {"standard_conforming_strings", "on"},
-	} {
-		c.send('S', buffer{}.str(p[0]).str(p[1]))
-	}
-	c.send('K', buffer{}.int32(int(c.pid)).int32(int(c.secret)))
-	c.ready()
-	return true
 }

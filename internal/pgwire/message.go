@@ -10,27 +10,29 @@ import (
 	"github.com/pushpam2404/minusone/internal/sql"
 )
 
-// shortcut: the parser does not limit chains like 1+1+1..., and a megabyte of one
-// overflows the stack, which kills the process. Raise this once it does.
-const maxMessage = 256 << 10
+// maxMessage bounds one message from a logged-in client.
+const maxMessage = 64 << 20
 
 type message struct {
 	kind byte
 	body []byte
 }
 
-func readMessage(r *bufio.Reader) (message, error) {
+func readMessage(r *bufio.Reader) (message, error) { return readLimited(r, maxMessage) }
+
+func readLimited(r *bufio.Reader, limit uint32) (message, error) {
 	var head [5]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return message{}, err
 	}
 	size := binary.BigEndian.Uint32(head[1:])
-	if size < 4 || size > maxMessage {
-		return message{}, sql.Errorf("54000", "message of %d bytes is outside the limit of %d", size, maxMessage)
+	if size < 4 || size > limit {
+		return message{}, sql.Errorf("54000", "message of %d bytes is outside the limit of %d", size, limit)
 	}
-	body := make([]byte, size-4)
-	_, err := io.ReadFull(r, body)
-	return message{head[0], body}, err
+	// The buffer grows as bytes arrive, so a declared size alone costs nothing.
+	var body bytes.Buffer
+	_, err := io.CopyN(&body, r, int64(size-4))
+	return message{head[0], body.Bytes()}, err
 }
 
 // send queues one message. A write error sticks in c.w and surfaces on Flush.

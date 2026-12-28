@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -29,6 +30,7 @@ type conn struct {
 	pending []message // taken off in while a subscription was streaming
 	gone    bool
 
+	user        string
 	pid, secret uint32
 	cancel      chan struct{}
 
@@ -136,9 +138,15 @@ func (c *conn) script(d *decoder, src string) error {
 	if !utf8.ValidString(src) {
 		return sql.Errorf("22021", "invalid byte sequence for encoding UTF8")
 	}
+	if answer, err := c.catalog(src); answer != nil || err != nil {
+		if err == nil {
+			c.sendResult(answer)
+		}
+		return err
+	}
 	stmts, params, err := sql.ParseParams(src, nil)
 	if err != nil {
-		return err
+		return catalogError(src, err)
 	}
 	// ParseParams reads a missing parameter as NULL, which must never be run.
 	if params > 0 {
@@ -146,24 +154,67 @@ func (c *conn) script(d *decoder, src string) error {
 	}
 	if len(stmts) == 0 {
 		c.send('I', nil)
+		return nil
 	}
-	for _, st := range stmts {
-		if sub, ok := st.(*sql.Subscribe); ok {
-			return c.subscribe(sub.Name)
+	if sub, ok := stmts[0].(*sql.Subscribe); ok && len(stmts) == 1 {
+		return c.subscribe(sub.Name)
+	}
+	return catalogError(src, c.run(stmts))
+}
+
+// run executes the statements of one message. As in Postgres, several of them
+// are one transaction unless the text itself says otherwise.
+func (c *conn) run(stmts []sql.Statement) (err error) {
+	if len(stmts) > 1 && slices.ContainsFunc(stmts, isSubscribe) {
+		return sql.Errorf(sql.CodeUnsupported, "SUBSCRIBE must be the only statement in its message")
+	}
+	implicit := false // a transaction this message opened by itself
+	defer func() {
+		if err != nil && implicit {
+			c.sess.Exec(&sql.Rollback{})
+		}
+	}()
+	for i, st := range stmts {
+		switch st.(type) {
+		case *sql.Begin, *sql.Commit, *sql.Rollback:
+			// BEGIN turns the implicit transaction into an ordinary one.
+			implicit = false
+		default:
+			if len(stmts) > 1 && c.sess.Status() == 'I' {
+				if _, err := c.sess.Exec(&sql.Begin{}); err != nil {
+					return err
+				}
+				implicit = true
+			}
 		}
 		res, err := c.sess.Exec(st)
 		if err != nil {
 			return err
 		}
-		if res.Columns != nil {
-			c.send('T', rowDescription(res.Columns, nil))
-			for _, row := range res.Rows {
-				c.send('D', dataRow(res.Columns, row, nil))
+		// Commit first, so a failure replaces the last statement's success.
+		if implicit && i == len(stmts)-1 {
+			if _, err := c.sess.Exec(&sql.Commit{}); err != nil {
+				return err
 			}
 		}
-		c.send('C', buffer{}.str(res.Tag))
+		c.sendResult(res)
 	}
 	return nil
+}
+
+func isSubscribe(st sql.Statement) bool {
+	_, ok := st.(*sql.Subscribe)
+	return ok
+}
+
+func (c *conn) sendResult(res *engine.Result) {
+	if res.Columns != nil {
+		c.send('T', rowDescription(res.Columns, nil))
+		for _, row := range res.Rows {
+			c.send('D', dataRow(res.Columns, row, nil))
+		}
+	}
+	c.send('C', buffer{}.str(res.Tag))
 }
 
 // ready ends a request: the client may send the next one.

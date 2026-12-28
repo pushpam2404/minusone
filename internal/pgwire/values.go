@@ -1,8 +1,6 @@
 package pgwire
 
 import (
-	"encoding/binary"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -37,7 +35,10 @@ func wireType(t value.Type) (oid, size, mod int) {
 		}
 		return oidInt8, 8, -1
 	case value.Numeric:
-		return oidNumeric, -1, (38<<16 | t.Mod) + 4
+		if t.Prec == 0 {
+			return oidNumeric, -1, -1
+		}
+		return oidNumeric, -1, (t.Prec<<16 | t.Mod) + 4
 	case value.Time:
 		return oidTimestamptz, 8, -1
 	}
@@ -56,20 +57,10 @@ func formatOf(formats []int, i int) int {
 	return formats[i]
 }
 
+// checkFormats makes sure formatOf can be used on every column.
 func checkFormats(cols []flow.Column, formats []int) error {
-	if cols == nil {
-		return nil
-	}
-	if len(formats) > 1 && len(formats) != len(cols) {
+	if cols != nil && len(formats) > 1 && len(formats) != len(cols) {
 		return sql.Errorf("08P01", "%d result formats for %d columns", len(formats), len(cols))
-	}
-	for i, c := range cols {
-		switch {
-		case formatOf(formats, i) == textFormat:
-		case c.Type.Kind != value.Bool && c.Type.Kind != value.Int && c.Type.Kind != value.Text:
-			return sql.Errorf(sql.CodeUnsupported,
-				"binary results are not supported for %s (column %q), ask for text format", c.Type, c.Name)
-		}
 	}
 	return nil
 }
@@ -90,14 +81,11 @@ func dataRow(cols []flow.Column, row value.Row, formats []int) buffer {
 		case v.IsNull():
 			m = m.int32(-1)
 		case formatOf(formats, i) == textFormat || v.Kind == value.Text:
-			s := value.Format(v, cols[i].Type)
-			m = append(m.int32(len(s)), s...)
-		case v.Kind == value.Bool:
-			m = append(m.int32(1), byte(v.I))
-		case cols[i].Type.Mod == 4:
-			m = m.int32(4).int32(int(v.I))
+			text := value.Format(v, cols[i].Type)
+			m = append(m.int32(len(text)), text...)
 		default:
-			m = binary.BigEndian.AppendUint64(m.int32(8), uint64(v.I))
+			b := binaryValue(v, cols[i].Type)
+			m = append(m.int32(len(b)), b...)
 		}
 	}
 	return m
@@ -108,28 +96,11 @@ func param(raw []byte, format, oid int) (value.Value, error) {
 	if format == textFormat {
 		return textParam(raw)
 	}
-	width := map[int]int{oidBool: 1, oidInt2: 2, oidInt4: 4, oidInt8: 8}[oid]
-	switch {
-	case oid == oidText || oid == oidVarchar || oid == oidUnknown:
-		return textParam(raw)
-	case width == 0:
-		return value.Value{}, sql.Errorf(sql.CodeUnsupported,
-			"binary parameters of type OID %d are not supported, send text format", oid)
-	case len(raw) != width:
-		return value.Value{}, sql.Errorf("22P03", "incorrect binary data format in a parameter")
-	case oid == oidBool:
-		return value.OfText(strconv.FormatBool(raw[0] != 0)), nil
+	s, err := binaryText(raw, oid)
+	if err != nil {
+		return value.Value{}, err
 	}
-	var n int64
-	switch width {
-	case 2:
-		n = int64(int16(binary.BigEndian.Uint16(raw)))
-	case 4:
-		n = int64(int32(binary.BigEndian.Uint32(raw)))
-	default:
-		n = int64(binary.BigEndian.Uint64(raw))
-	}
-	return value.OfText(strconv.FormatInt(n, 10)), nil
+	return textParam([]byte(s))
 }
 
 func textParam(raw []byte) (value.Value, error) {
